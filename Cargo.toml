@@ -1,0 +1,22 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/dfa-secret-scrub",
+    "crates/dfa-secret-scrub-wasm",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85.0"
+license = "MIT"
+repository = "https://github.com/pb-commits-it/dfa-secret-scrub"
+description = "Linear-time O(n) SIMD Aho-Corasick and non-backtracking DFA streaming secret scrubber"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+[profile.bench]
+lto = "thin"
+codegen-units = 1

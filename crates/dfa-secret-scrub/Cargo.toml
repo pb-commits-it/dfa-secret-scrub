@@ -1,0 +1,30 @@
+[package]
+name = "dfa-secret-scrub"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description.workspace = true
+publish = false
+
+[lib]
+bench = false
+
+[dependencies]
+aho-corasick = "1.1"
+crc32fast = "1.5"
+regex-automata = { version = "0.4", default-features = false, features = ["alloc", "dfa-build", "dfa-search", "syntax"] }
+regex-syntax = { version = "0.8", default-features = false }
+
+[dev-dependencies]
+criterion = { version = "=0.5.1", default-features = false }
+proptest = { version = ">=1.6.0, <1.7.0", default-features = false, features = ["std"] }
+
+[[bench]]
+name = "throughput_gbps"
+harness = false
+
+[[bench]]
+name = "redos_adversarial"
+harness = false

@@ -1,0 +1,236 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 720" width="1200" height="720" role="img" aria-labelledby="title desc">
+  <title id="title">dfa-secret-scrub — Streaming Automata Architecture and Measured CPU Performance (Light)</title>
+  <desc id="desc">Pipeline from chunked input through SIMD Aho-Corasick, 2x-unrolled u64 SWAR 4-digit prefilter, anchored dense DFAs, structural checksum validators, and a bounded 2048-byte holdback ring, paired with measured Criterion single-core throughput (3.42 to 4.48 GiB/s) and linear ReDoS scaling (32 to 512 KiB) on AMD Ryzen 7 9700X.</desc>
+  <metadata>MIT License — Copyright (c) 2026 pb-commits-it. Standalone SVG using CSS system fallback font stacks; zero bundled font binaries and zero external network fetches.</metadata>
+  <defs>
+    <style>
+      .serif { font-family: 'Instrument Serif', Georgia, 'Times New Roman', serif; }
+      .sans { font-family: 'Inter Tight', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; }
+      .mono { font-family: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, monospace; font-variant-numeric: tabular-nums; }
+    </style>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 8 5 L 0 9 z" fill="#1F3FA8"/>
+    </marker>
+    <marker id="arrow-red" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 8 5 L 0 9 z" fill="#D8432A"/>
+    </marker>
+  </defs>
+
+  <!-- Bone Paper Ground -->
+  <rect width="1200" height="720" fill="#EDEBE6"/>
+  <rect x="16" y="16" width="1168" height="688" fill="none" stroke="#C8C4B8" stroke-width="1"/>
+
+  <!-- Header & Title Block -->
+  <text x="40" y="54" class="serif" font-size="34" fill="#1B1B22">dfa-secret-scrub</text>
+  <text x="40" y="76" class="sans" font-size="13.5" fill="#52525E">Linear-time O(n) SIMD Aho-Corasick + non-backtracking DFA streaming secret scrubber</text>
+
+  <g transform="translate(812, 26)">
+    <rect width="348" height="54" fill="#E4E1DA" stroke="#C8C4B8" stroke-width="1"/>
+    <line x1="0" y1="27" x2="348" y2="27" stroke="#C8C4B8" stroke-width="1"/>
+    <line x1="162" y1="0" x2="162" y2="54" stroke="#C8C4B8" stroke-width="1"/>
+    <text x="10" y="18" class="mono" font-size="10.5" fill="#1B1B22">RUST 1.85 + WASM32</text>
+    <text x="172" y="18" class="mono" font-size="10.5" fill="#1F3FA8">REV 0.1.0 · MIT</text>
+    <text x="10" y="44" class="mono" font-size="10" fill="#52525E">RYZEN 7 9700X · 1 CORE</text>
+    <text x="172" y="44" class="mono" font-size="10" fill="#52525E">2026-12-23 · pb-commits-it</text>
+  </g>
+  <line x1="40" y1="92" x2="1160" y2="92" stroke="#1B1B22" stroke-width="1.2"/>
+
+  <!-- Band 1: Streaming Automata Pipeline -->
+  <text x="40" y="114" class="mono" font-size="11" font-weight="600" letter-spacing="0.8" fill="#1F3FA8">01 · BOUNDED-MEMORY STREAMING AUTOMATA ARCHITECTURE</text>
+
+  <!-- Dashed Vermilion Trust Boundary around Holdback Core -->
+  <rect x="218" y="126" width="752" height="156" rx="3" fill="#F4DFD9" fill-opacity="0.28" stroke="#D8432A" stroke-width="1.3" stroke-dasharray="6 4"/>
+  <text x="232" y="143" class="mono" font-size="10" font-weight="600" fill="#D8432A">TRUST BOUNDARY · O(1) HOLDBACK RING (&lt;= 2048 B · MAX_FINDING_BYTES = 1024 B · ZEROED ON DROP &amp; ERR)</text>
+
+  <!-- Stage 1: Input -->
+  <rect x="40" y="156" width="158" height="82" rx="2" fill="#E4E1DA" stroke="#1B1B22" stroke-width="1"/>
+  <text x="52" y="178" class="mono" font-size="10.5" font-weight="600" fill="#1B1B22">INPUT STREAM</text>
+  <text x="52" y="198" class="sans" font-size="12" fill="#52525E">1..=65,536 B chunks</text>
+  <text x="52" y="216" class="sans" font-size="12" fill="#52525E">Rust io::Write or</text>
+  <text x="52" y="231" class="mono" font-size="10" fill="#1F3FA8">Node TransformStream</text>
+
+  <!-- Stage 2: Dual Prefilter -->
+  <rect x="234" y="156" width="218" height="82" rx="2" fill="#DFE5F5" stroke="#1F3FA8" stroke-width="1.2"/>
+  <text x="248" y="178" class="mono" font-size="10.5" font-weight="600" fill="#1F3FA8">DUAL LINEAR PREFILTER</text>
+  <text x="248" y="198" class="sans" font-size="12" fill="#1B1B22">SIMD Aho-Corasick DFA (19 pfx)</text>
+  <text x="248" y="215" class="sans" font-size="12" fill="#1B1B22">2x-unrolled u64 SWAR 4-digit</text>
+  <text x="248" y="231" class="mono" font-size="10" fill="#52525E">Cached cursor · O(n) digit-safe</text>
+
+  <!-- Stage 3: Dense DFAs -->
+  <rect x="488" y="156" width="214" height="82" rx="2" fill="#DFE5F5" stroke="#1F3FA8" stroke-width="1.2"/>
+  <text x="502" y="178" class="mono" font-size="10.5" font-weight="600" fill="#1F3FA8">ANCHORED DENSE DFAs</text>
+  <text x="502" y="198" class="sans" font-size="12" fill="#1B1B22">8 disjoint RuleKind DFAs</text>
+  <text x="502" y="215" class="sans" font-size="12" fill="#1B1B22">Post-prefix state jump</text>
+  <text x="502" y="231" class="mono" font-size="10" fill="#52525E">0 backtracking · 1-byte resume</text>
+
+  <!-- Stage 4: Validators -->
+  <rect x="738" y="156" width="216" height="82" rx="2" fill="#EDEBE6" stroke="#1B1B22" stroke-width="1"/>
+  <text x="752" y="178" class="mono" font-size="10.5" font-weight="600" fill="#1B1B22">STRUCTURAL VALIDATORS</text>
+  <text x="752" y="198" class="sans" font-size="12" fill="#1B1B22">Base62 CRC32 · 1-pass Luhn</text>
+  <text x="752" y="215" class="sans" font-size="12" fill="#1B1B22">V2 Macaroon · JWT JSON alg</text>
+  <text x="752" y="231" class="mono" font-size="10" fill="#52525E">2-byte left/right boundary guard</text>
+
+  <!-- Stage 5: Output -->
+  <rect x="996" y="156" width="164" height="82" rx="2" fill="#E4E1DA" stroke="#1B1B22" stroke-width="1"/>
+  <text x="1010" y="178" class="mono" font-size="10.5" font-weight="600" fill="#1B1B22">SCRUBBED OUTPUT</text>
+  <text x="1010" y="198" class="sans" font-size="12" fill="#52525E">Verified matches -&gt; mask</text>
+  <text x="1010" y="215" class="sans" font-size="12" fill="#52525E">Exact u64 [start, end)</text>
+  <text x="1010" y="231" class="mono" font-size="10" fill="#D8432A">Poisoned on write Err</text>
+
+  <!-- Forward Arrows -->
+  <line x1="198" y1="197" x2="232" y2="197" stroke="#1F3FA8" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <line x1="452" y1="197" x2="486" y2="197" stroke="#1F3FA8" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <line x1="702" y1="197" x2="736" y2="197" stroke="#1F3FA8" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <line x1="954" y1="197" x2="994" y2="197" stroke="#1F3FA8" stroke-width="1.5" marker-end="url(#arrow)"/>
+
+  <!-- Aborted-Prefix Re-Scan Return Loop -->
+  <path d="M 886 238 L 886 270 L 343 270 L 343 240" fill="none" stroke="#D8432A" stroke-width="1.2" stroke-dasharray="4 3" marker-end="url(#arrow-red)"/>
+  <text x="364" y="263" class="mono" font-size="10" fill="#D8432A">ABORTED DECOY -&gt; FLUSH 1 B, RE-SCAN AT cand + 1 (CATCHES EMBEDDED TOKENS)</text>
+
+  <line x1="40" y1="298" x2="1160" y2="298" stroke="#C8C4B8" stroke-width="1"/>
+
+  <!-- Band 2 Left: Measured Single-Core Throughput Chart (0..5.0 GiB/s) -->
+  <g transform="translate(40, 314)">
+    <text x="0" y="14" class="mono" font-size="11" font-weight="600" letter-spacing="0.8" fill="#1F3FA8">02 · SINGLE-CORE THROUGHPUT (1 MiB JSON/HTTP LOGS · n = 100)</text>
+    <text x="0" y="31" class="sans" font-size="12" fill="#52525E">Criterion point estimate (GiB/s) with 95% CI whiskers · zero-origin axis</text>
+
+    <g transform="translate(0, 48)">
+      <!-- Gridlines at 0, 1, 2, 3, 4, 5 GiB/s (70 px per GiB/s) -->
+      <line x1="156" y1="0" x2="156" y2="246" stroke="#1B1B22" stroke-width="1"/>
+      <line x1="226" y1="0" x2="226" y2="246" stroke="#C8C4B8" stroke-width="0.8"/>
+      <line x1="296" y1="0" x2="296" y2="246" stroke="#C8C4B8" stroke-width="0.8"/>
+      <line x1="366" y1="0" x2="366" y2="246" stroke="#C8C4B8" stroke-width="0.8"/>
+      <line x1="436" y1="0" x2="436" y2="246" stroke="#C8C4B8" stroke-width="0.8"/>
+      <line x1="506" y1="0" x2="506" y2="246" stroke="#C8C4B8" stroke-width="0.8"/>
+      <line x1="156" y1="246" x2="506" y2="246" stroke="#1B1B22" stroke-width="1"/>
+
+      <!-- 1.50 GB/s = 1.40 GiB/s target line at 156 + 1.40 * 70 = 254 -->
+      <line x1="254" y1="-6" x2="254" y2="246" stroke="#D8432A" stroke-width="1.4" stroke-dasharray="5 3"/>
+      <text x="259" y="6" class="mono" font-size="9.5" font-weight="600" fill="#D8432A">TARGET 1.40 GiB/s (1.5 GB/s)</text>
+
+      <!-- scrub_slice_clean: 4.48 GiB/s (w=314), CI 4.45..4.51 (467..472) -->
+      <text x="148" y="35" text-anchor="end" class="mono" font-size="11" fill="#1B1B22">scrub_slice (clean)</text>
+      <rect x="156" y="20" width="314" height="22" fill="#1F3FA8"/>
+      <line x1="467" y1="31" x2="472" y2="31" stroke="#D8432A" stroke-width="2"/>
+      <line x1="467" y1="26" x2="467" y2="36" stroke="#D8432A" stroke-width="1.5"/>
+      <line x1="472" y1="26" x2="472" y2="36" stroke="#D8432A" stroke-width="1.5"/>
+      <text x="478" y="35" class="mono" font-size="11" font-weight="600" fill="#1B1B22">4.48 GiB/s</text>
+
+      <!-- scan_slice_mixed: 3.94 GiB/s (w=276), CI 3.80..4.07 (422..441) -->
+      <text x="148" y="73" text-anchor="end" class="mono" font-size="11" fill="#1B1B22">scan_slice (mixed)</text>
+      <rect x="156" y="58" width="276" height="22" fill="#1F3FA8" fill-opacity="0.9"/>
+      <line x1="422" y1="69" x2="441" y2="69" stroke="#D8432A" stroke-width="2"/>
+      <line x1="422" y1="64" x2="422" y2="74" stroke="#D8432A" stroke-width="1.5"/>
+      <line x1="441" y1="64" x2="441" y2="74" stroke="#D8432A" stroke-width="1.5"/>
+      <text x="448" y="73" class="mono" font-size="11" font-weight="600" fill="#1B1B22">3.94 GiB/s</text>
+
+      <!-- stream_64k_clean: 3.87 GiB/s (w=271), CI 3.78..3.94 (421..432) -->
+      <text x="148" y="111" text-anchor="end" class="mono" font-size="11" fill="#1B1B22">stream 64K (clean)</text>
+      <rect x="156" y="96" width="271" height="22" fill="#1F3FA8" fill-opacity="0.82"/>
+      <line x1="421" y1="107" x2="432" y2="107" stroke="#D8432A" stroke-width="2"/>
+      <line x1="421" y1="102" x2="421" y2="112" stroke="#D8432A" stroke-width="1.5"/>
+      <line x1="432" y1="102" x2="432" y2="112" stroke="#D8432A" stroke-width="1.5"/>
+      <text x="439" y="111" class="mono" font-size="11" font-weight="600" fill="#1B1B22">3.87 GiB/s</text>
+
+      <!-- scrub_slice_mixed: 3.71 GiB/s (w=260), CI 3.65..3.77 (411..420) -->
+      <text x="148" y="149" text-anchor="end" class="mono" font-size="11" fill="#1B1B22">scrub_slice (mixed)</text>
+      <rect x="156" y="134" width="260" height="22" fill="#1F3FA8" fill-opacity="0.74"/>
+      <line x1="411" y1="145" x2="420" y2="145" stroke="#D8432A" stroke-width="2"/>
+      <line x1="411" y1="140" x2="411" y2="150" stroke="#D8432A" stroke-width="1.5"/>
+      <line x1="420" y1="140" x2="420" y2="150" stroke="#D8432A" stroke-width="1.5"/>
+      <text x="427" y="149" class="mono" font-size="11" font-weight="600" fill="#1B1B22">3.71 GiB/s</text>
+
+      <!-- stream_64k_mixed: 3.71 GiB/s (w=259), CI 3.62..3.78 (410..421) -->
+      <text x="148" y="187" text-anchor="end" class="mono" font-size="11" fill="#1B1B22">stream 64K (mixed)</text>
+      <rect x="156" y="172" width="259" height="22" fill="#1F3FA8" fill-opacity="0.66"/>
+      <line x1="410" y1="183" x2="421" y2="183" stroke="#D8432A" stroke-width="2"/>
+      <line x1="410" y1="178" x2="410" y2="188" stroke="#D8432A" stroke-width="1.5"/>
+      <line x1="421" y1="178" x2="421" y2="188" stroke="#D8432A" stroke-width="1.5"/>
+      <text x="428" y="187" class="mono" font-size="11" font-weight="600" fill="#1B1B22">3.71 GiB/s</text>
+
+      <!-- scan_slice_clean: 3.42 GiB/s (w=239), CI 3.17..3.67 (378..413) -->
+      <text x="148" y="225" text-anchor="end" class="mono" font-size="11" fill="#1B1B22">scan_slice (clean)</text>
+      <rect x="156" y="210" width="239" height="22" fill="#1F3FA8" fill-opacity="0.58"/>
+      <line x1="378" y1="221" x2="413" y2="221" stroke="#D8432A" stroke-width="2"/>
+      <line x1="378" y1="216" x2="378" y2="226" stroke="#D8432A" stroke-width="1.5"/>
+      <line x1="413" y1="216" x2="413" y2="226" stroke="#D8432A" stroke-width="1.5"/>
+      <text x="420" y="225" class="mono" font-size="11" font-weight="600" fill="#1B1B22">3.42 GiB/s</text>
+
+      <!-- X-axis tick labels -->
+      <text x="156" y="264" text-anchor="middle" class="mono" font-size="10" fill="#52525E">0.0</text>
+      <text x="226" y="264" text-anchor="middle" class="mono" font-size="10" fill="#52525E">1.0</text>
+      <text x="296" y="264" text-anchor="middle" class="mono" font-size="10" fill="#52525E">2.0</text>
+      <text x="366" y="264" text-anchor="middle" class="mono" font-size="10" fill="#52525E">3.0</text>
+      <text x="436" y="264" text-anchor="middle" class="mono" font-size="10" fill="#52525E">4.0</text>
+      <text x="506" y="264" text-anchor="middle" class="mono" font-size="10" fill="#52525E">5.0 GiB/s</text>
+    </g>
+  </g>
+
+  <!-- Vertical divider between charts -->
+  <line x1="604" y1="316" x2="604" y2="652" stroke="#C8C4B8" stroke-width="1"/>
+
+  <!-- Band 2 Right: Adversarial ReDoS Linear Scaling Chart (0..512 KiB, 0..1000 us) -->
+  <g transform="translate(632, 314)">
+    <text x="0" y="14" class="mono" font-size="11" font-weight="600" letter-spacing="0.8" fill="#1F3FA8">03 · ADVERSARIAL ReDoS SCALING (jwt_nearmiss · n = 100)</text>
+    <text x="0" y="31" class="sans" font-size="12" fill="#52525E">Linear O(n): 16x input -&gt; 17.1x time · all 128 KiB corpora &lt; 0.5 ms</text>
+
+    <!-- Plot area: x=56..512 (0..512 KiB), y=0..246 (0..1000 us -> 0.246 px/us) -->
+    <g transform="translate(0, 48)">
+      <line x1="56" y1="0" x2="512" y2="0" stroke="#C8C4B8" stroke-width="0.8"/>
+      <line x1="56" y1="61.5" x2="512" y2="61.5" stroke="#C8C4B8" stroke-width="0.8"/>
+      <line x1="56" y1="123" x2="512" y2="123" stroke="#D8432A" stroke-width="1.2" stroke-dasharray="5 3"/>
+      <line x1="56" y1="184.5" x2="512" y2="184.5" stroke="#C8C4B8" stroke-width="0.8"/>
+      <line x1="56" y1="246" x2="512" y2="246" stroke="#1B1B22" stroke-width="1"/>
+      <line x1="56" y1="0" x2="56" y2="246" stroke="#1B1B22" stroke-width="1"/>
+
+      <text x="506" y="117" text-anchor="end" class="mono" font-size="9.5" fill="#D8432A">128 KiB BUDGET: 500 us</text>
+
+      <!-- Ideal O(n) reference line (32k=50.3us -> 512k=804.8us => y=48.0) -->
+      <line x1="56" y1="246" x2="512" y2="48.0" stroke="#52525E" stroke-width="1" stroke-dasharray="3 3"/>
+
+      <!-- Measured Criterion polyline: (32k, 50.3)->(84.5,233.6), (64k, 106.3)->(113.0,219.8), (128k, 248.1)->(170.0,185.0), (256k, 406.1)->(284.0,146.1), (512k, 861.1)->(512.0,34.2) -->
+      <polyline points="56,246 84.5,233.6 113.0,219.8 170.0,185.0 284.0,146.1 512.0,34.2" fill="none" stroke="#1F3FA8" stroke-width="2.4"/>
+
+      <!-- 95% CI whiskers & data points -->
+      <circle cx="84.5" cy="233.6" r="3.5" fill="#1F3FA8"/>
+      <circle cx="113.0" cy="219.8" r="3.5" fill="#1F3FA8"/>
+      <line x1="170.0" y1="182.0" x2="170.0" y2="188.1" stroke="#D8432A" stroke-width="2"/>
+      <circle cx="170.0" cy="185.0" r="4.5" fill="#D8432A"/>
+      <line x1="284.0" y1="145.2" x2="284.0" y2="146.9" stroke="#1F3FA8" stroke-width="2"/>
+      <circle cx="284.0" cy="146.1" r="3.5" fill="#1F3FA8"/>
+      <line x1="512.0" y1="28.8" x2="512.0" y2="38.8" stroke="#1F3FA8" stroke-width="2"/>
+      <circle cx="512.0" cy="34.2" r="4" fill="#1F3FA8"/>
+
+      <!-- Leader-line callout on 128 KiB point -->
+      <line x1="173" y1="189" x2="216" y2="218" stroke="#D8432A" stroke-width="1"/>
+      <text x="222" y="221" class="mono" font-size="10" font-weight="600" fill="#D8432A">128 KiB ladder: 248 us (&lt; 500 us)</text>
+      <text x="506" y="20" text-anchor="end" class="mono" font-size="10" font-weight="600" fill="#1F3FA8">512 KiB: 861 us</text>
+
+      <!-- Compact 128 KiB all-corpora readout card -->
+      <rect x="70" y="10" width="244" height="86" fill="#E4E1DA" stroke="#C8C4B8" stroke-width="1"/>
+      <text x="80" y="26" class="mono" font-size="9.5" font-weight="600" fill="#1B1B22">128 KiB ADVERSARIAL (est [95% CI])</text>
+      <text x="80" y="43" class="mono" font-size="9.5" fill="#52525E">digit_flood_twos :  61.3 us [60..63]</text>
+      <text x="80" y="58" class="mono" font-size="9.5" fill="#52525E">jwt_quotes_128k  : 300.1 us [283..322]</text>
+      <text x="80" y="73" class="mono" font-size="9.5" fill="#52525E">card_nearmiss    : 302.3 us [300..305]</text>
+      <text x="80" y="88" class="mono" font-size="9.5" fill="#52525E">prefix_storm     : 405.5 us [383..431]</text>
+
+      <!-- Y-axis tick labels -->
+      <text x="48" y="249" text-anchor="end" class="mono" font-size="10" fill="#52525E">0</text>
+      <text x="48" y="188" text-anchor="end" class="mono" font-size="10" fill="#52525E">250</text>
+      <text x="48" y="126" text-anchor="end" class="mono" font-size="10" fill="#52525E">500</text>
+      <text x="48" y="65" text-anchor="end" class="mono" font-size="10" fill="#52525E">750</text>
+      <text x="48" y="4" text-anchor="end" class="mono" font-size="10" fill="#52525E">1000 us</text>
+
+      <!-- X-axis tick labels -->
+      <text x="56" y="264" text-anchor="middle" class="mono" font-size="10" fill="#52525E">0</text>
+      <text x="170" y="264" text-anchor="middle" class="mono" font-size="10" fill="#52525E">128</text>
+      <text x="284" y="264" text-anchor="middle" class="mono" font-size="10" fill="#52525E">256</text>
+      <text x="398" y="264" text-anchor="middle" class="mono" font-size="10" fill="#52525E">384</text>
+      <text x="506" y="264" text-anchor="end" class="mono" font-size="10" fill="#52525E">512 KiB</text>
+    </g>
+  </g>
+
+  <!-- Footer Caption -->
+  <line x1="40" y1="664" x2="1160" y2="664" stroke="#C8C4B8" stroke-width="1"/>
+  <text x="40" y="686" class="mono" font-size="10" fill="#52525E">METHOD: Criterion v0.5.1 (n = 100 samples, point estimate + 95% CI) · cargo bench --locked -p dfa-secret-scrub --benches · Ryzen 7 9700X · rustc 1.85.0 · GPU: not measured.</text>
+</svg>

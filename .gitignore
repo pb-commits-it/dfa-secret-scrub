@@ -1,0 +1,6 @@
+/target/
+/.toolchain/
+/.scratch/
+/node_modules/
+*.swp
+.DS_Store

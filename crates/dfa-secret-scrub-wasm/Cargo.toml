@@ -1,0 +1,15 @@
+[package]
+name = "dfa-secret-scrub-wasm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "WebAssembly C-ABI streaming secret scrubber exports for dfa-secret-scrub"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+dfa-secret-scrub = { version = "0.1.0", path = "../dfa-secret-scrub" }

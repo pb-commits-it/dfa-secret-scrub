@@ -1,0 +1,118 @@
+# `dfa-secret-scrub`
+
+Linear-time `O(n)` secret and credential detector and streaming scrubber written in `#![forbid(unsafe_code)]` Rust with a zero-dependency WebAssembly `TransformStream` for Node.js 22+.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-benchmark-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/architecture-benchmark-light.svg" />
+  <img alt="dfa-secret-scrub streaming automata architecture and measured CPU benchmarks" src="docs/assets/architecture-benchmark-light.svg" width="100%" />
+</picture>
+
+## Why This Exists
+
+Log pipelines, Server-Sent Events (SSE) proxies, and CI output collectors face three failure modes with naive regex scrubbers:
+
+1. **Backtracking ReDoS:** Pathological repeated prefixes or near-miss JWT/card strings trigger exponential or quadratic blowup in PCRE/backtracking engines.
+2. **Chunk-Boundary Prefix Bleed:** A credential split across arbitrary `1`-byte TCP or SSE chunks either escapes detection or leaks its first bytes before the validator finishes.
+3. **Aborted-Decoy Masking:** A failed long prefix such as a truncated JWT header followed by a valid credential (`<jwt-header>.<valid-token>!`) can hide the embedded credential if the stream flushes the aborted buffer without re-scanning from `cand + 1`.
+
+`dfa-secret-scrub` solves all three deterministically:
+
+- **Dual linear prefilter (`0` backtracking):** A `19`-prefix SIMD `Aho-Corasick` DFA (`aho-corasick`) paired with a `2x`-unrolled `u64` SWAR 4-digit payment-card prefilter and a cached per-window cursor (`O(n)` even on `1 MiB` digit floods).
+- **Precompiled anchored dense DFAs:** Built with `regex-automata::dfa::dense::DFA` (`MatchKind::All`, minimized) and precomputed post-prefix transition states; no backtracking regex engine is linked.
+- **Exact slice/stream equivalence:** `MAX_FINDING_BYTES = 1024` and `STREAM_HOLDBACK_BYTES = 2048` (`2 KiB`) are enforced identically across `scan_slice`, `scrub_slice`, `StreamScanner`, and `StreamScrubber`. Deterministic boundary tests plus `proptest` (`128`-case randomized equivalence and `1`-byte zero-prefix-bleed suites across all `8` rules, plus `32`-case multi-KiB `0..=65,536`-byte split seam tests) verify bit-for-bit slice/stream equality, strict `1`-byte zero prefix bleed, and `O(1)` (`<= 2 KiB`) holdback capacity.
+- **Fail-closed I/O poisoning & zeroing on drop:** If the underlying `std::io::Write` fails, `StreamScrubber` zeroes and clears its holdback buffer and poisons itself so retries cannot leak held bytes or duplicate findings; `StreamCore::drop` also zeroes the holdback buffer whenever a stream is dropped early.
+
+## Supported Rules & Structural Validators
+
+| `RuleKind` | Lexical Grammar & Cap | Structural Validator | `checksum_verified` |
+|---|---|---|---|
+| `GithubCrc32Token` | `gh[pousr]_` + `36` Base62 chars (`40` B) | 6-char big-endian Base62 IEEE `CRC32` over 30-byte body | `true` |
+| `NpmCrc32Token` | `npm_` + `36` Base62 chars (`40` B) | 6-char big-endian Base62 IEEE `CRC32` over 30-byte body | `true` |
+| `AwsAccessKeyId` | Official IAM 4-byte prefix + `16` chars (`20` B) | Strict RFC 4648 uppercase Base32 `[A-Z2-7]{16}` | `false` |
+| `StripeApiKey` | Live/restricted prefix + `24..=248` Base62 (`<= 256` B) | Bounded Base62 payload + identifier boundaries | `false` |
+| `SlackApiToken` | `xox[bpars]-` + numeric segments + Base62 (`<= 128` B) | Multi-segment hyphenated structure | `false` |
+| `PypiMacaroonToken` | `pypi-Ag[E-L]` + URL-safe Base64 (`<= 512` B) | Binary V2 macaroon framing (`0x02`, location/id, caveats, 32-byte `0x06` sig) | `true` |
+| `JwtThreeSegment` | `eyJ` + 3 URL-safe Base64 segments (`<= 1024` B) | Canonical Base64url + bounded `O(k)` JSON object parser requiring string `"alg"` | `true` |
+| `PaymentCardLuhn` | `13..=19` digits (contiguous or `4-4-4-4` / `4-6-5`, `<= 23` B) | Single-pass Luhn mod-10 + network IIN/length + non-test IIN filter + 2-byte boundary guard | `true` |
+
+## Usage
+
+### Rust (`crates/dfa-secret-scrub`)
+
+```rust
+use dfa_secret_scrub::Engine;
+
+let engine = Engine::default_ruleset();
+
+// Single-buffer scan and scrub
+let findings = engine.scan_slice(log_bytes);
+let clean = engine.scrub_slice(log_bytes, b"[REDACTED]");
+
+// Bounded O(1)-memory (<= 2 KiB holdback) streaming scrubber
+let mut scrubber = engine.stream_scrubber(Vec::new(), b"[REDACTED]");
+for chunk in log_bytes.chunks(1) {
+    scrubber.write_chunk(chunk)?;
+}
+let (scrubbed_bytes, stream_findings) = scrubber.finish()?;
+assert_eq!(scrubbed_bytes, clean);
+assert_eq!(stream_findings, findings);
+```
+
+### Zero-Dependency Node.js 22+ WebAssembly `TransformStream` (`packages/dfa-secret-scrub-wasm`)
+
+`packages/dfa-secret-scrub-wasm` is currently a source-built private workspace package (`"private": true`); build the WASM artifact with `cargo build -p dfa-secret-scrub-wasm --target wasm32-unknown-unknown --locked --release` before importing locally.
+
+```ts
+import { createSecretScrubTransformStream } from "dfa-secret-scrub-wasm";
+
+const scrub = createSecretScrubTransformStream({
+  replacement: "[REDACTED]",
+  onFinding: (finding) => {
+    console.error(finding.rule, finding.startOffset, finding.endOffset, finding.checksumVerified);
+  },
+});
+
+const safeStream = sseByteStream.pipeThrough(scrub);
+```
+
+The WASM crate (`crates/dfa-secret-scrub-wasm`) uses a validated guest allocation registry and opaque handle table with zero `unsafe {}` blocks (`#![deny(unsafe_code)]`; only the `#[no_mangle]` export attributes are scoped) and zeroes transient input and output buffers after use. Runtime JS ships as Node.js 22+ ES modules (`src/index.mjs`, `src/stream.mjs`) paired with strict TypeScript declarations (`src/index.d.ts`) and zero npm dependencies.
+
+## Measured Performance
+
+Single-core CPU measurements recorded via `cargo +1.85.0 bench --locked -p dfa-secret-scrub --benches` (Criterion `0.5.1`, `n = 100` samples, point estimate and 95% confidence interval) on **AMD Ryzen 7 9700X (8-Core Processor)**, `rustc 1.85.0` (`bench` profile with thin LTO and `codegen-units = 1`).
+
+| Workload | Input Size | Time (est `[95% CI]`) | Throughput (est `[95% CI]`) | GPU |
+|---|---:|---:|---:|---|
+| `scrub_slice` (clean JSON/HTTP logs) | `1 MiB` | `218.0 us` `[216.6, 219.6]` | `4.48 GiB/s` (`4.81 GB/s`) `[4.45, 4.51]` | not measured |
+| `scan_slice` (mixed JSON/HTTP + secrets) | `1 MiB` | `248.1 us` `[240.0, 257.0]` | `3.94 GiB/s` (`4.23 GB/s`) `[3.80, 4.07]` | not measured |
+| `StreamScrubber` (`64 KiB` chunks, clean) | `1 MiB` | `252.6 us` `[248.0, 258.1]` | `3.87 GiB/s` (`4.15 GB/s`) `[3.78, 3.94]` | not measured |
+| `scrub_slice` (mixed JSON/HTTP + secrets) | `1 MiB` | `263.3 us` `[259.0, 267.7]` | `3.71 GiB/s` (`3.98 GB/s`) `[3.65, 3.77]` | not measured |
+| `StreamScrubber` (`64 KiB` chunks, mixed) | `1 MiB` | `263.5 us` `[258.3, 269.5]` | `3.71 GiB/s` (`3.98 GB/s`) `[3.62, 3.78]` | not measured |
+| `scan_slice` (clean JSON/HTTP logs) | `1 MiB` | `285.8 us` `[266.0, 307.7]` | `3.42 GiB/s` (`3.67 GB/s`) `[3.17, 3.67]` | not measured |
+| Adversarial `digit_flood_twos` | `128 KiB` | `61.3 us` `[59.9, 62.7]` | `1.99 GiB/s` `[1.95, 2.04]` | not measured |
+| Adversarial `jwt_nearmiss_quotes` | `128 KiB` | `300.1 us` `[283.3, 321.8]` | `416.6 MiB/s` `[388.4, 441.3]` | not measured |
+| Adversarial `card_luhn_nearmiss` | `128 KiB` | `302.3 us` `[299.7, 305.3]` | `413.6 MiB/s` `[409.5, 417.2]` | not measured |
+| Adversarial `prefix_quote_storm` | `128 KiB` | `405.5 us` `[382.7, 431.3]` | `308.2 MiB/s` `[289.8, 326.6]` | not measured |
+
+Linear ReDoS scaling ladder (`redos_scaling_ladder/jwt_nearmiss`, Criterion `n = 100`): `32 KiB = 50.3 us [50.0, 50.8]` -> `64 KiB = 106.3 us [104.1, 109.2]` -> `128 KiB = 248.1 us [235.5, 260.0]` -> `256 KiB = 406.1 us [403.0, 409.7]` -> `512 KiB = 861.1 us [842.2, 883.1]` (`17.1x` elapsed time for `16x` input bytes).
+
+## Verification & Synthetic-Fixture Hygiene
+
+No real credentials and no full synthetic credential fixtures are committed in source, tests, benchmarks, or documentation (only short lexical detector prefixes, DFA grammars, and 6-digit test-IIN filter constants appear in rule definitions and boundary tests). All valid test/benchmark tokens and full checksum-failing decoys are synthesized in RAM at runtime. Run local secret scanning with `gitleaks dir --redact --exit-code 1` and `gitleaks git --redact --exit-code 1` (invoked automatically by `./scripts/verify.sh` when `gitleaks` is installed, or enforced fail-closed with `VERIFY_REQUIRE_SECURITY=1`).
+
+```bash
+# Local verification (zero-.github check, fmt, clippy on Rust 1.85.0, debug + release tests, WASM build, node --test, quick bench)
+./scripts/verify.sh
+
+# Strict offline verification with fail-closed security scanners (gitleaks, cargo-audit, cargo-deny)
+(TARGET_DIR="$(mktemp -d)"; trap 'rm -rf "$TARGET_DIR"' EXIT; \
+  VERIFY_REQUIRE_SECURITY=1 CARGO_NET_OFFLINE=true CARGO_TARGET_DIR="$TARGET_DIR" ./scripts/verify.sh)
+
+# Full Criterion benchmarks
+cargo bench --locked -p dfa-secret-scrub --benches
+```
+
+## License
+
+MIT License — Copyright (c) 2026 pb-commits-it. See [`LICENSE`](LICENSE).
