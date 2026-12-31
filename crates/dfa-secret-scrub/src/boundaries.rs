@@ -86,7 +86,7 @@ pub(crate) fn left_boundary_ok(kind: RuleKind, prev0: Option<u8>, prev1: Option<
             }
             true
         }
-        RuleKind::Custom(_) => true,
+        RuleKind::Custom(_) | RuleKind::ContextualField => true,
     }
 }
 
@@ -129,7 +129,7 @@ pub(crate) fn right_boundary_ok(kind: RuleKind, next1: Option<u8>, next2: Option
             }
             true
         }
-        RuleKind::Custom(_) => true,
+        RuleKind::Custom(_) | RuleKind::ContextualField => true,
     }
 }
 

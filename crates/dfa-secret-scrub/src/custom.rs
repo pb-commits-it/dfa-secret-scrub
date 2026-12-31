@@ -13,6 +13,7 @@ use regex_syntax::hir::{Hir, HirKind};
 use regex_syntax::ParserBuilder;
 
 use crate::boundaries::custom_left_boundary_ok;
+use crate::context::{CompiledContext, ContextConfig};
 use crate::rules::{CompiledCustomRule, CompiledRule, CompiledRuleset, RuleBoundary, AC_PREFIXES};
 use crate::{Engine, RuleKind, MAX_FINDING_BYTES};
 
@@ -161,6 +162,8 @@ pub enum CompileError {
     MatchWithinPrefix { rule: String, prefix: String },
     /// JSON custom-rule configuration failed strict bounded parsing.
     JsonConfigError(String),
+    /// Contextual redaction configuration failed validation.
+    InvalidContextConfig(String),
 }
 
 impl fmt::Display for CompileError {
@@ -234,6 +237,7 @@ impl fmt::Display for CompileError {
                 "rule {rule:?} pattern matches strictly inside its own prefix {prefix:?}"
             ),
             Self::JsonConfigError(msg) => write!(f, "invalid JSON rules config: {msg}"),
+            Self::InvalidContextConfig(msg) => write!(f, "invalid context config: {msg}"),
         }
     }
 }
@@ -408,6 +412,7 @@ fn dfa_can_overlap_live_scans(
 pub struct EngineBuilder {
     builtins_enabled: [bool; 8],
     custom_rules: Vec<CustomRuleSpec>,
+    context_config: Option<ContextConfig>,
     limits: CompileLimits,
 }
 
@@ -423,6 +428,7 @@ impl EngineBuilder {
         Self {
             builtins_enabled: [true; 8],
             custom_rules: Vec::new(),
+            context_config: None,
             limits: CompileLimits::default(),
         }
     }
@@ -432,8 +438,16 @@ impl EngineBuilder {
         Self {
             builtins_enabled: [false; 8],
             custom_rules: Vec::new(),
+            context_config: None,
             limits: CompileLimits::default(),
         }
+    }
+
+    /// Enables structured contextual redaction (JSON, KV/logfmt, HTTP headers,
+    /// URL queries, and PEM blocks) using `config`.
+    pub fn with_context_config(mut self, config: ContextConfig) -> Self {
+        self.context_config = Some(config);
+        self
     }
 
     /// Overrides the compile-time anti-DoS [`CompileLimits`].
@@ -547,7 +561,13 @@ impl EngineBuilder {
             }
         }
 
-        // 2. Validate pairwise trigger disjointness across all enabled built-in + custom prefixes.
+        // 2. Validate contextual config (if enabled) and unified pairwise trigger disjointness
+        //    across the full union: built-in prefixes ∪ custom prefixes ∪ contextual keys.
+        let compiled_context = match self.context_config {
+            Some(cfg) => Some(CompiledContext::validate_and_compile(cfg)?),
+            None => None,
+        };
+
         let mut all_triggers: Vec<(&[u8], bool)> = Vec::new();
         for &(p, kind) in AC_PREFIXES {
             if let Some(idx) = kind.builtin_index() {
@@ -559,6 +579,11 @@ impl EngineBuilder {
         for spec in &self.custom_rules {
             for p in &spec.prefixes {
                 all_triggers.push((p.as_slice(), false));
+            }
+        }
+        if let Some(ctx) = &compiled_context {
+            for k in &ctx.keys {
+                all_triggers.push((k.name.as_bytes(), true));
             }
         }
         validate_trigger_set(&all_triggers)?;
@@ -674,6 +699,7 @@ impl EngineBuilder {
         let ruleset = CompiledRuleset::build_from_parts(
             self.builtins_enabled,
             compiled_customs,
+            compiled_context,
             self.limits.max_total_dfa_bytes,
         )?;
         Ok(Engine::from_compiled(ruleset))

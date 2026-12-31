@@ -1,5 +1,5 @@
 //! SIMD `Aho-Corasick` prefix prefilter, autovectorized 4-digit card prefilter,
-//! and precompiled anchored non-backtracking `DFA` matchers.
+//! contextual key prefilter, and precompiled anchored non-backtracking `DFA` matchers.
 
 use aho_corasick::{
     AhoCorasick, AhoCorasickBuilder, AhoCorasickKind, Input as AcInput, MatchKind as AcMatchKind,
@@ -15,6 +15,7 @@ use crate::boundaries::{
     find_card_candidate, rule_left_boundary_ok, rule_needs_second_right_byte,
     rule_right_boundary_ok,
 };
+use crate::context::{CompiledContext, ExactSpanMatch};
 use crate::custom::{BoundaryMode, CompileError};
 use crate::validators::validate_candidate;
 use crate::{RuleKind, MAX_FINDING_BYTES};
@@ -115,7 +116,8 @@ pub(crate) struct CompiledRuleset {
     pub(crate) builtin_rule_idx: [Option<usize>; 8],
     pub(crate) custom_rule_base: usize,
     pub(crate) custom_names: Vec<String>,
-    pub(crate) max_prefix_len: usize,
+    pub(crate) context: Option<CompiledContext>,
+    pub(crate) max_trigger_len: usize,
     pub(crate) total_dfa_bytes: usize,
 }
 
@@ -125,6 +127,18 @@ pub(crate) struct CandidateHit {
     pub(crate) kind: RuleKind,
     pub(crate) start_state: StateID,
     pub(crate) prefed: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum WindowCandidate {
+    Dfa(CandidateHit),
+    Context { pos: usize, key_id: usize },
+}
+
+pub(crate) struct WindowCandidateBatch {
+    pub(crate) pos: usize,
+    pub(crate) items: [Option<WindowCandidate>; 3],
+    pub(crate) len: usize,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -143,13 +157,14 @@ pub(crate) enum CandidateEval {
     NeedMoreBytes(PendingCandidate),
 }
 
-/// Stateful per-window cursor caching the next `Aho-Corasick` prefix hit so
-/// interleaved card candidates never trigger quadratic re-scanning.
+/// Stateful per-window cursor caching the next `Aho-Corasick` prefix hit and
+/// optional contextual key hit so interleaved candidates never trigger quadratic re-scanning.
 pub(crate) struct WindowScanner<'a, 'b> {
     rules: &'a CompiledRuleset,
     window: &'b [u8],
     prev2: [Option<u8>; 2],
     next_ac: Option<Option<CandidateHit>>,
+    next_ctx: Option<Option<(usize, usize)>>,
     prefilter_hits: u64,
 }
 
@@ -165,6 +180,7 @@ impl<'a, 'b> WindowScanner<'a, 'b> {
             window,
             prev2,
             next_ac: None,
+            next_ctx: None,
             prefilter_hits: 0,
         }
     }
@@ -175,13 +191,13 @@ impl<'a, 'b> WindowScanner<'a, 'b> {
     }
 
     #[inline]
-    pub(crate) fn next_candidate(&mut self, start: usize) -> Option<CandidateHit> {
+    fn poll_ac(&mut self, start: usize) -> Option<CandidateHit> {
         if let Some(Some(hit)) = self.next_ac {
             if hit.pos < start {
                 self.next_ac = None;
             }
         }
-        let ac_hit = match self.next_ac {
+        match self.next_ac {
             Some(cached) => cached,
             None => {
                 let hit = self.rules.ac.as_ref().and_then(|ac| {
@@ -199,24 +215,121 @@ impl<'a, 'b> WindowScanner<'a, 'b> {
                 self.next_ac = Some(hit);
                 hit
             }
-        };
-        if self.rules.card_enabled {
-            let card_limit = ac_hit.map_or(self.window.len(), |h| h.pos);
-            if let Some(card_pos) = find_card_candidate(self.window, start, card_limit, self.prev2)
-            {
+        }
+    }
+
+    #[inline]
+    pub(crate) fn next_candidates(&mut self, start: usize) -> Option<WindowCandidateBatch> {
+        let ac_hit = self.poll_ac(start);
+
+        // Fast path for Engine::default_ruleset() and custom-only rulesets (zero contextual overhead).
+        let Some(ctx) = &self.rules.context else {
+            if self.rules.card_enabled {
+                let card_limit = ac_hit.map_or(self.window.len(), |h| h.pos);
+                if let Some(card_pos) =
+                    find_card_candidate(self.window, start, card_limit, self.prev2)
+                {
+                    self.prefilter_hits += 1;
+                    let card_hit = CandidateHit {
+                        pos: card_pos,
+                        kind: RuleKind::PaymentCardLuhn,
+                        start_state: self.rules.card_post4_state,
+                        prefed: 4,
+                    };
+                    return Some(WindowCandidateBatch {
+                        pos: card_pos,
+                        items: [Some(WindowCandidate::Dfa(card_hit)), None, None],
+                        len: 1,
+                    });
+                }
+            }
+            if let Some(hit) = ac_hit {
                 self.prefilter_hits += 1;
-                return Some(CandidateHit {
+                return Some(WindowCandidateBatch {
+                    pos: hit.pos,
+                    items: [Some(WindowCandidate::Dfa(hit)), None, None],
+                    len: 1,
+                });
+            }
+            return None;
+        };
+
+        // Contextual path: merge primary AC, contextual AC, and SWAR card cursors monotonically.
+        if let Some(Some((pos, _))) = self.next_ctx {
+            if pos < start {
+                self.next_ctx = None;
+            }
+        }
+        let ctx_hit = match self.next_ctx {
+            Some(cached) => cached,
+            None => {
+                let hit = ctx.find_next(self.window, start);
+                self.next_ctx = Some(hit);
+                hit
+            }
+        };
+
+        let earliest_non_card = match (ac_hit, ctx_hit) {
+            (Some(a), Some((cpos, _))) => a.pos.min(cpos),
+            (Some(a), None) => a.pos,
+            (None, Some((cpos, _))) => cpos,
+            (None, None) => self.window.len(),
+        };
+
+        let card_hit = if self.rules.card_enabled {
+            let card_limit = earliest_non_card.saturating_add(1).min(self.window.len());
+            find_card_candidate(self.window, start, card_limit, self.prev2).map(|card_pos| {
+                CandidateHit {
                     pos: card_pos,
                     kind: RuleKind::PaymentCardLuhn,
                     start_state: self.rules.card_post4_state,
                     prefed: 4,
-                });
+                }
+            })
+        } else {
+            None
+        };
+
+        let mut min_pos = usize::MAX;
+        if let Some(h) = ac_hit {
+            min_pos = min_pos.min(h.pos);
+        }
+        if let Some((pos, _)) = ctx_hit {
+            min_pos = min_pos.min(pos);
+        }
+        if let Some(h) = card_hit {
+            min_pos = min_pos.min(h.pos);
+        }
+        if min_pos == usize::MAX {
+            return None;
+        }
+
+        let mut items = [None, None, None];
+        let mut len = 0usize;
+        if let Some(h) = ac_hit {
+            if h.pos == min_pos {
+                items[len] = Some(WindowCandidate::Dfa(h));
+                len += 1;
             }
         }
-        if ac_hit.is_some() {
-            self.prefilter_hits += 1;
+        if let Some((pos, key_id)) = ctx_hit {
+            if pos == min_pos {
+                items[len] = Some(WindowCandidate::Context { pos, key_id });
+                len += 1;
+            }
         }
-        ac_hit
+        if let Some(h) = card_hit {
+            if h.pos == min_pos {
+                items[len] = Some(WindowCandidate::Dfa(h));
+                len += 1;
+            }
+        }
+        self.prefilter_hits += len as u64;
+        Some(WindowCandidateBatch {
+            pos: min_pos,
+            items,
+            len,
+        })
     }
 }
 
@@ -252,13 +365,14 @@ fn compile_builtin_rule(kind: RuleKind, max_len: usize, pattern: &str) -> Compil
 
 impl CompiledRuleset {
     pub(crate) fn build_default() -> Self {
-        Self::build_from_parts([true; 8], Vec::new(), usize::MAX)
+        Self::build_from_parts([true; 8], Vec::new(), None, usize::MAX)
             .expect("default ruleset must always compile")
     }
 
     pub(crate) fn build_from_parts(
         builtins_enabled: [bool; 8],
         compiled_customs: Vec<CompiledCustomRule>,
+        context: Option<CompiledContext>,
         max_total_dfa_bytes: usize,
     ) -> Result<Self, CompileError> {
         let mut rules: Vec<CompiledRule> = Vec::with_capacity(8 + compiled_customs.len());
@@ -372,6 +486,9 @@ impl CompiledRuleset {
             StateID::ZERO
         };
 
+        let ctx_max_key_len = context.as_ref().map_or(0, |c| c.max_key_len);
+        let max_trigger_len = max_prefix_len.max(ctx_max_key_len).max(1);
+
         Ok(Self {
             ac,
             ac_meta,
@@ -381,7 +498,8 @@ impl CompiledRuleset {
             builtin_rule_idx,
             custom_rule_base,
             custom_names,
-            max_prefix_len,
+            context,
+            max_trigger_len,
             total_dfa_bytes,
         })
     }
@@ -395,7 +513,7 @@ impl CompiledRuleset {
             }
             None => match kind {
                 RuleKind::Custom(c) => &self.rules[self.custom_rule_base + usize::from(c)],
-                _ => unreachable!("handled by builtin_index"),
+                _ => unreachable!("non-DFA rule kind passed to rule_for"),
             },
         }
     }
@@ -409,6 +527,83 @@ impl CompiledRuleset {
                 .map_or("CustomRule", String::as_str),
             other => other.as_str(),
         }
+    }
+
+    #[inline]
+    pub(crate) fn context_key_name(&self, key_id: usize) -> Option<&str> {
+        self.context
+            .as_ref()
+            .and_then(|ctx| ctx.keys.get(key_id))
+            .map(|k| k.name.as_str())
+    }
+
+    /// Checks whether any enabled primary (built-in or custom) DFA rule matches
+    /// the exact span `[val_start, val_end)` inside `window`.
+    pub(crate) fn match_primary_exact_span(
+        &self,
+        window: &[u8],
+        prev2: [Option<u8>; 2],
+        val_start: usize,
+        val_end: usize,
+        is_eof: bool,
+        dfa_transitions: &mut u64,
+    ) -> ExactSpanMatch {
+        if let Some(ac) = &self.ac {
+            let probe_end = val_start.saturating_add(self.max_trigger_len).min(val_end);
+            if let Some(m) = ac.find(AcInput::new(window).span(val_start..probe_end)) {
+                if m.start() == val_start {
+                    let meta = &self.ac_meta[m.pattern().as_usize()];
+                    let hit = CandidateHit {
+                        pos: val_start,
+                        kind: meta.kind,
+                        start_state: meta.post_prefix_state,
+                        prefed: meta.prefix_len,
+                    };
+                    match self.eval_candidate(hit, window, prev2, is_eof, dfa_transitions) {
+                        CandidateEval::Match {
+                            end,
+                            checksum_verified,
+                        } if end == val_end => {
+                            return ExactSpanMatch::Match {
+                                kind: hit.kind,
+                                checksum_verified,
+                            };
+                        }
+                        CandidateEval::NeedMoreBytes(_) => return ExactSpanMatch::NeedMore,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let span_len = val_end - val_start;
+        if self.card_enabled && (13..=23).contains(&span_len) {
+            if let Some(card_pos) =
+                find_card_candidate(window, val_start, (val_start + 1).min(val_end), prev2)
+            {
+                if card_pos == val_start {
+                    let hit = CandidateHit {
+                        pos: val_start,
+                        kind: RuleKind::PaymentCardLuhn,
+                        start_state: self.card_post4_state,
+                        prefed: 4,
+                    };
+                    match self.eval_candidate(hit, window, prev2, is_eof, dfa_transitions) {
+                        CandidateEval::Match {
+                            end,
+                            checksum_verified,
+                        } if end == val_end => {
+                            return ExactSpanMatch::Match {
+                                kind: RuleKind::PaymentCardLuhn,
+                                checksum_verified,
+                            };
+                        }
+                        CandidateEval::NeedMoreBytes(_) => return ExactSpanMatch::NeedMore,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        ExactSpanMatch::None
     }
 
     /// Creates a linear-time cached candidate cursor over `window`.

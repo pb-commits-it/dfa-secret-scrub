@@ -6,10 +6,16 @@ use core::marker::PhantomData;
 use std::io::{self, Write};
 use std::sync::Arc;
 
-use crate::crypto::zeroize_bytes;
+use crate::context::{
+    eval_context_candidate, resume_context_candidate, ActiveContextSuppression, ContextEval,
+    PendingContext, SuppressionStep,
+};
+use crate::crypto::{zeroize_bytes, HmacSha256State};
 use crate::redact::RedactionPolicy;
-use crate::rules::{CandidateEval, CompiledRuleset, PendingCandidate};
-use crate::{Finding, STREAM_HOLDBACK_BYTES};
+use crate::rules::{
+    CandidateEval, CompiledRuleset, PendingCandidate, WindowCandidate, WindowCandidateBatch,
+};
+use crate::{DetailedFinding, Finding, RuleKind, STREAM_HOLDBACK_BYTES};
 
 /// Deterministic work, redaction, and memory-bound counters collected during
 /// slice or streaming execution.
@@ -38,59 +44,345 @@ fn advance_prev2(prev2: [Option<u8>; 2], window: &[u8], consumed: usize) -> [Opt
     }
 }
 
-trait StreamSink {
+pub(crate) trait StreamSink {
     type Error;
     fn on_plain(&mut self, bytes: &[u8]) -> Result<(), Self::Error>;
     fn on_finding(
         &mut self,
         finding: Finding,
         rule_name: &str,
+        context_key: Option<&str>,
         matched: &[u8],
+    ) -> Result<(), Self::Error>;
+    fn begin_suppression_hmac(&self) -> Option<HmacSha256State>;
+    fn on_suppressed_finding(
+        &mut self,
+        finding: Finding,
+        rule_name: &str,
+        context_key: Option<&str>,
+        digest: Option<[u8; 32]>,
     ) -> Result<(), Self::Error>;
 }
 
+#[derive(Clone, Copy, Debug)]
+enum PendingWork {
+    Dfa(PendingCandidate),
+    Context(PendingContext),
+}
+
+enum WindowOutcome {
+    Resolved {
+        consumed: usize,
+        pending: Option<PendingWork>,
+    },
+    BeginSuppression {
+        consumed: usize,
+        suppression: Box<ActiveContextSuppression>,
+    },
+}
+
+struct BestMatch {
+    redact_start: usize,
+    end: usize,
+    rule: RuleKind,
+    checksum_verified: bool,
+    key_id: Option<usize>,
+}
+
+enum BatchOutcome {
+    Match(BestMatch),
+    BeginSuppression {
+        redact_start: usize,
+        consumed_to: usize,
+        suppression: Box<ActiveContextSuppression>,
+    },
+    NeedMore(PendingWork),
+    NoMatch,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_candidate_batch(
+    rules: &CompiledRuleset,
+    batch: WindowCandidateBatch,
+    window: &[u8],
+    prev2: [Option<u8>; 2],
+    base_offset: u64,
+    is_eof: bool,
+    dfa_transitions: &mut u64,
+) -> BatchOutcome {
+    // Fast 1-candidate path (always taken under unified trigger validation).
+    if batch.len == 1 {
+        let Some(cand) = batch.items[0] else {
+            return BatchOutcome::NoMatch;
+        };
+        return match cand {
+            WindowCandidate::Dfa(hit) => {
+                match rules.eval_candidate(hit, window, prev2, is_eof, dfa_transitions) {
+                    CandidateEval::Match {
+                        end,
+                        checksum_verified,
+                    } => BatchOutcome::Match(BestMatch {
+                        redact_start: hit.pos,
+                        end,
+                        rule: hit.kind,
+                        checksum_verified,
+                        key_id: None,
+                    }),
+                    CandidateEval::NoMatch => BatchOutcome::NoMatch,
+                    CandidateEval::NeedMoreBytes(p) => BatchOutcome::NeedMore(PendingWork::Dfa(p)),
+                }
+            }
+            WindowCandidate::Context { pos, key_id } => {
+                let ctx = rules.context.as_ref().expect("context enabled");
+                match eval_context_candidate(
+                    rules,
+                    ctx,
+                    key_id,
+                    pos,
+                    window,
+                    prev2,
+                    base_offset,
+                    is_eof,
+                    dfa_transitions,
+                ) {
+                    ContextEval::Match {
+                        redact_start,
+                        end,
+                        rule,
+                        checksum_verified,
+                        key_id,
+                    } => BatchOutcome::Match(BestMatch {
+                        redact_start,
+                        end,
+                        rule,
+                        checksum_verified,
+                        key_id: Some(key_id),
+                    }),
+                    ContextEval::BeginSuppression {
+                        redact_start,
+                        consumed_to,
+                        suppression,
+                    } => BatchOutcome::BeginSuppression {
+                        redact_start,
+                        consumed_to,
+                        suppression,
+                    },
+                    ContextEval::NeedMoreBytes(p) => {
+                        BatchOutcome::NeedMore(PendingWork::Context(p))
+                    }
+                    ContextEval::NoMatch => BatchOutcome::NoMatch,
+                }
+            }
+        };
+    }
+
+    // Defense-in-depth same-offset resolution across multiple candidate sources:
+    // evaluate every candidate at `batch.pos`, hold back if any needs more bytes,
+    // and select the longest-safe coverage when multiple match.
+    let mut best: Option<BestMatch> = None;
+    let mut best_sup: Option<(usize, usize, Box<ActiveContextSuppression>)> = None;
+
+    for slot in batch.items.iter().take(batch.len) {
+        let Some(cand) = *slot else {
+            continue;
+        };
+        match cand {
+            WindowCandidate::Dfa(hit) => {
+                match rules.eval_candidate(hit, window, prev2, is_eof, dfa_transitions) {
+                    CandidateEval::NeedMoreBytes(p) => {
+                        return BatchOutcome::NeedMore(PendingWork::Dfa(p));
+                    }
+                    CandidateEval::Match {
+                        end,
+                        checksum_verified,
+                    } => {
+                        if best.as_ref().is_none_or(|b| end > b.end) {
+                            best = Some(BestMatch {
+                                redact_start: hit.pos,
+                                end,
+                                rule: hit.kind,
+                                checksum_verified,
+                                key_id: None,
+                            });
+                        }
+                    }
+                    CandidateEval::NoMatch => {}
+                }
+            }
+            WindowCandidate::Context { pos, key_id } => {
+                let ctx = rules.context.as_ref().expect("context enabled");
+                match eval_context_candidate(
+                    rules,
+                    ctx,
+                    key_id,
+                    pos,
+                    window,
+                    prev2,
+                    base_offset,
+                    is_eof,
+                    dfa_transitions,
+                ) {
+                    ContextEval::NeedMoreBytes(p) => {
+                        return BatchOutcome::NeedMore(PendingWork::Context(p));
+                    }
+                    ContextEval::BeginSuppression {
+                        redact_start,
+                        consumed_to,
+                        suppression,
+                    } => {
+                        best_sup = Some((redact_start, consumed_to, suppression));
+                    }
+                    ContextEval::Match {
+                        redact_start,
+                        end,
+                        rule,
+                        checksum_verified,
+                        key_id,
+                    } => {
+                        if best.as_ref().is_none_or(|b| end > b.end) {
+                            best = Some(BestMatch {
+                                redact_start,
+                                end,
+                                rule,
+                                checksum_verified,
+                                key_id: Some(key_id),
+                            });
+                        }
+                    }
+                    ContextEval::NoMatch => {}
+                }
+            }
+        }
+    }
+
+    if let Some((redact_start, consumed_to, suppression)) = best_sup {
+        return BatchOutcome::BeginSuppression {
+            redact_start,
+            consumed_to,
+            suppression,
+        };
+    }
+    match best {
+        Some(m) => BatchOutcome::Match(m),
+        None => BatchOutcome::NoMatch,
+    }
+}
+
 /// Resolves all provably decided bytes in `window`, invoking `sink.on_plain` for safe
-/// byte runs and `sink.on_finding` for verified findings. Returns `(consumed, pending)`,
-/// where `window[consumed..]` is the unresolved tail (`<= MAX_FINDING_BYTES + 1` bytes
-/// when `!is_eof`, or `0` at EOF) and `pending`, if `Some`, is anchored at `window[consumed]`.
+/// byte runs and `sink.on_finding` for verified findings.
 #[allow(clippy::too_many_arguments)]
 fn process_window<S: StreamSink>(
     rules: &CompiledRuleset,
     window: &[u8],
     base_offset: u64,
     prev2: [Option<u8>; 2],
-    initial_pending: Option<PendingCandidate>,
+    initial_pending: Option<PendingWork>,
     is_eof: bool,
     metrics: &mut StreamMetrics,
     sink: &mut S,
-) -> Result<(usize, Option<PendingCandidate>), S::Error> {
+) -> Result<WindowOutcome, S::Error> {
     let mut emitted = 0usize;
     let mut pos = 0usize;
 
     if let Some(pending) = initial_pending {
-        let kind = pending.kind;
-        match rules.resume_candidate(pending, window, 0, is_eof, &mut metrics.dfa_transitions) {
-            CandidateEval::Match {
-                end,
-                checksum_verified,
-            } => {
-                let finding = Finding {
-                    rule: kind,
-                    byte_range: base_offset..(base_offset + end as u64),
-                    checksum_verified,
-                };
-                sink.on_finding(finding, rules.rule_name(kind), &window[..end])?;
-                metrics.findings_count += 1;
-                metrics.bytes_redacted += end as u64;
-                emitted = end;
-                pos = end;
+        match pending {
+            PendingWork::Dfa(p) => {
+                let kind = p.kind;
+                match rules.resume_candidate(p, window, 0, is_eof, &mut metrics.dfa_transitions) {
+                    CandidateEval::Match {
+                        end,
+                        checksum_verified,
+                    } => {
+                        let finding = Finding {
+                            rule: kind,
+                            byte_range: base_offset..(base_offset + end as u64),
+                            checksum_verified,
+                        };
+                        sink.on_finding(finding, rules.rule_name(kind), None, &window[..end])?;
+                        metrics.findings_count += 1;
+                        metrics.bytes_redacted += end as u64;
+                        emitted = end;
+                        pos = end;
+                    }
+                    CandidateEval::NoMatch => {
+                        pos = 1;
+                    }
+                    CandidateEval::NeedMoreBytes(next_pending) => {
+                        debug_assert!(!is_eof);
+                        return Ok(WindowOutcome::Resolved {
+                            consumed: 0,
+                            pending: Some(PendingWork::Dfa(next_pending)),
+                        });
+                    }
+                }
             }
-            CandidateEval::NoMatch => {
-                pos = 1;
-            }
-            CandidateEval::NeedMoreBytes(next_pending) => {
-                debug_assert!(!is_eof);
-                return Ok((0, Some(next_pending)));
+            PendingWork::Context(p) => {
+                let ctx = rules.context.as_ref().expect("context enabled");
+                match resume_context_candidate(
+                    rules,
+                    ctx,
+                    p,
+                    0,
+                    window,
+                    prev2,
+                    base_offset,
+                    is_eof,
+                    &mut metrics.dfa_transitions,
+                ) {
+                    ContextEval::Match {
+                        redact_start,
+                        end,
+                        rule,
+                        checksum_verified,
+                        key_id,
+                    } => {
+                        if redact_start > emitted {
+                            sink.on_plain(&window[emitted..redact_start])?;
+                        }
+                        let finding = Finding {
+                            rule,
+                            byte_range: (base_offset + redact_start as u64)
+                                ..(base_offset + end as u64),
+                            checksum_verified,
+                        };
+                        sink.on_finding(
+                            finding,
+                            rules.rule_name(rule),
+                            rules.context_key_name(key_id),
+                            &window[redact_start..end],
+                        )?;
+                        metrics.findings_count += 1;
+                        metrics.bytes_redacted += (end - redact_start) as u64;
+                        emitted = end;
+                        pos = end;
+                    }
+                    ContextEval::BeginSuppression {
+                        redact_start,
+                        consumed_to,
+                        mut suppression,
+                    } => {
+                        if redact_start > emitted {
+                            sink.on_plain(&window[emitted..redact_start])?;
+                        }
+                        if let Some(h) = sink.begin_suppression_hmac() {
+                            suppression.attach_hmac(h, &window[redact_start..consumed_to]);
+                        }
+                        return Ok(WindowOutcome::BeginSuppression {
+                            consumed: consumed_to,
+                            suppression,
+                        });
+                    }
+                    ContextEval::NoMatch => {
+                        pos = 1;
+                    }
+                    ContextEval::NeedMoreBytes(next_pending) => {
+                        debug_assert!(!is_eof);
+                        return Ok(WindowOutcome::Resolved {
+                            consumed: 0,
+                            pending: Some(PendingWork::Context(next_pending)),
+                        });
+                    }
+                }
             }
         }
     }
@@ -104,16 +396,19 @@ fn process_window<S: StreamSink>(
                 }
                 emitted = window.len();
             }
-            break Ok((emitted, None));
+            break Ok(WindowOutcome::Resolved {
+                consumed: emitted,
+                pending: None,
+            });
         }
 
-        let Some(hit) = scanner.next_candidate(pos) else {
+        let Some(batch) = scanner.next_candidates(pos) else {
             let flush_to = if is_eof {
                 window.len()
             } else {
                 window
                     .len()
-                    .saturating_sub(rules.max_prefix_len - 1)
+                    .saturating_sub(rules.max_trigger_len - 1)
                     .max(pos)
             };
             if flush_to > emitted {
@@ -122,10 +417,13 @@ fn process_window<S: StreamSink>(
                 }
                 emitted = flush_to;
             }
-            break Ok((emitted, None));
+            break Ok(WindowOutcome::Resolved {
+                consumed: emitted,
+                pending: None,
+            });
         };
 
-        let cand = hit.pos;
+        let cand = batch.pos;
         if cand > emitted {
             if let Err(err) = sink.on_plain(&window[emitted..cand]) {
                 break Err(err);
@@ -133,32 +431,67 @@ fn process_window<S: StreamSink>(
             emitted = cand;
         }
 
-        match rules.eval_candidate(hit, window, prev2, is_eof, &mut metrics.dfa_transitions) {
-            CandidateEval::Match {
-                end,
-                checksum_verified,
-            } => {
+        match eval_candidate_batch(
+            rules,
+            batch,
+            window,
+            prev2,
+            base_offset,
+            is_eof,
+            &mut metrics.dfa_transitions,
+        ) {
+            BatchOutcome::Match(m) => {
+                if m.redact_start > emitted {
+                    if let Err(err) = sink.on_plain(&window[emitted..m.redact_start]) {
+                        break Err(err);
+                    }
+                }
                 let finding = Finding {
-                    rule: hit.kind,
-                    byte_range: (base_offset + cand as u64)..(base_offset + end as u64),
-                    checksum_verified,
+                    rule: m.rule,
+                    byte_range: (base_offset + m.redact_start as u64)..(base_offset + m.end as u64),
+                    checksum_verified: m.checksum_verified,
                 };
-                if let Err(err) =
-                    sink.on_finding(finding, rules.rule_name(hit.kind), &window[cand..end])
-                {
+                let ctx_key = m.key_id.and_then(|id| rules.context_key_name(id));
+                if let Err(err) = sink.on_finding(
+                    finding,
+                    rules.rule_name(m.rule),
+                    ctx_key,
+                    &window[m.redact_start..m.end],
+                ) {
                     break Err(err);
                 }
                 metrics.findings_count += 1;
-                metrics.bytes_redacted += (end - cand) as u64;
-                emitted = end;
-                pos = end;
+                metrics.bytes_redacted += (m.end - m.redact_start) as u64;
+                emitted = m.end;
+                pos = m.end;
             }
-            CandidateEval::NoMatch => {
+            BatchOutcome::BeginSuppression {
+                redact_start,
+                consumed_to,
+                mut suppression,
+            } => {
+                if redact_start > emitted {
+                    if let Err(err) = sink.on_plain(&window[emitted..redact_start]) {
+                        break Err(err);
+                    }
+                }
+                if let Some(h) = sink.begin_suppression_hmac() {
+                    suppression.attach_hmac(h, &window[redact_start..consumed_to]);
+                }
+                break Ok(WindowOutcome::BeginSuppression {
+                    consumed: consumed_to,
+                    suppression,
+                });
+            }
+            BatchOutcome::NoMatch => {
                 pos = cand + 1;
             }
-            CandidateEval::NeedMoreBytes(next_pending) => {
+            BatchOutcome::NeedMore(next_pending) => {
                 debug_assert!(!is_eof);
-                break Ok((emitted, Some(next_pending)));
+                break Ok(WindowOutcome::Resolved {
+                    consumed: emitted,
+                    pending: Some(next_pending),
+                });
             }
         }
     };
@@ -167,12 +500,88 @@ fn process_window<S: StreamSink>(
     result
 }
 
+/// Zero-copy slice driver executing the exact same window & suppression logic
+/// as [`StreamCore`], guaranteeing bit-for-bit slice/stream parity.
+pub(crate) fn run_slice<S: StreamSink>(
+    rules: &CompiledRuleset,
+    input: &[u8],
+    sink: &mut S,
+) -> Result<StreamMetrics, S::Error> {
+    let mut metrics = StreamMetrics {
+        bytes_scanned: input.len() as u64,
+        ..StreamMetrics::default()
+    };
+    let mut cursor = 0usize;
+    let mut prev2 = [None, None];
+
+    while cursor < input.len() {
+        let window = &input[cursor..];
+        match process_window(
+            rules,
+            window,
+            cursor as u64,
+            prev2,
+            None,
+            true,
+            &mut metrics,
+            sink,
+        )? {
+            WindowOutcome::Resolved { consumed, .. } => {
+                prev2 = advance_prev2(prev2, window, consumed);
+                cursor += consumed;
+            }
+            WindowOutcome::BeginSuppression {
+                consumed,
+                mut suppression,
+            } => {
+                let rest = &window[consumed..];
+                let (sup_consumed, pending_quote_byte) = match suppression.consume(rest) {
+                    SuppressionStep::Continue => {
+                        let pq = suppression.take_pending_quote_at_eof();
+                        (rest.len(), pq)
+                    }
+                    SuppressionStep::Done {
+                        consumed: c,
+                        pending_quote_byte,
+                    } => (c, pending_quote_byte),
+                };
+                let digest = suppression.finalize_digest();
+                let finding = Finding {
+                    rule: RuleKind::ContextualField,
+                    byte_range: suppression.start_offset
+                        ..(suppression.start_offset + suppression.bytes_suppressed),
+                    checksum_verified: false,
+                };
+                let ctx_key = rules.context_key_name(suppression.key_id);
+                sink.on_suppressed_finding(
+                    finding,
+                    RuleKind::ContextualField.as_str(),
+                    ctx_key,
+                    digest,
+                )?;
+                metrics.findings_count += 1;
+                metrics.bytes_redacted += suppression.bytes_suppressed;
+                if pending_quote_byte {
+                    sink.on_plain(b"\"")?;
+                    prev2 = [suppression.last2[1], Some(b'"')];
+                } else {
+                    prev2 = suppression.last2;
+                }
+                cursor += consumed + sup_consumed;
+            }
+        }
+    }
+
+    Ok(metrics)
+}
+
 struct StreamCore {
     rules: Arc<CompiledRuleset>,
     buf: Vec<u8>,
     base_offset: u64,
     prev2: [Option<u8>; 2],
-    pending: Option<PendingCandidate>,
+    pending: Option<PendingWork>,
+    suppression: Option<Box<ActiveContextSuppression>>,
     metrics: StreamMetrics,
 }
 
@@ -184,6 +593,7 @@ impl StreamCore {
             base_offset: 0,
             prev2: [None, None],
             pending: None,
+            suppression: None,
             metrics: StreamMetrics::default(),
         }
     }
@@ -192,6 +602,35 @@ impl StreamCore {
         zeroize_bytes(&mut self.buf);
         self.buf.clear();
         self.pending = None;
+        self.suppression = None;
+    }
+
+    fn finish_suppression<S: StreamSink>(
+        &mut self,
+        mut sup: Box<ActiveContextSuppression>,
+        pending_quote_byte: bool,
+        sink: &mut S,
+    ) -> Result<(), S::Error> {
+        let digest = sup.finalize_digest();
+        let end_offset = sup.start_offset + sup.bytes_suppressed;
+        let finding = Finding {
+            rule: RuleKind::ContextualField,
+            byte_range: sup.start_offset..end_offset,
+            checksum_verified: false,
+        };
+        let ctx_key = self.rules.context_key_name(sup.key_id);
+        sink.on_suppressed_finding(finding, RuleKind::ContextualField.as_str(), ctx_key, digest)?;
+        self.metrics.findings_count += 1;
+        self.metrics.bytes_redacted += sup.bytes_suppressed;
+        if pending_quote_byte {
+            sink.on_plain(b"\"")?;
+            self.prev2 = [sup.last2[1], Some(b'"')];
+            self.base_offset = end_offset + 1;
+        } else {
+            self.prev2 = sup.last2;
+            self.base_offset = end_offset;
+        }
+        Ok(())
     }
 
     fn push_chunk<S: StreamSink>(
@@ -204,42 +643,104 @@ impl StreamCore {
         }
         self.metrics.bytes_scanned += chunk.len() as u64;
 
-        while !self.buf.is_empty() && !chunk.is_empty() {
-            let old_len = self.buf.len();
-            let space = STREAM_HOLDBACK_BYTES - old_len;
-            let take = space.min(chunk.len());
-            self.buf.extend_from_slice(&chunk[..take]);
-            self.metrics.peak_holdback_bytes = self.metrics.peak_holdback_bytes.max(self.buf.len());
-
-            let (consumed, next_pending) = process_window(
-                &self.rules,
-                &self.buf,
-                self.base_offset,
-                self.prev2,
-                self.pending.take(),
-                false,
-                &mut self.metrics,
-                sink,
-            )?;
-            self.prev2 = advance_prev2(self.prev2, &self.buf, consumed);
-            self.base_offset += consumed as u64;
-
-            if consumed >= old_len && take < chunk.len() {
-                // Seam resolved with more input waiting: switch to zero-copy scan on remaining `chunk`.
-                self.buf.clear();
-                self.pending = None;
-                chunk = &chunk[consumed - old_len..];
-                break;
+        loop {
+            if let Some(mut sup) = self.suppression.take() {
+                match sup.consume(chunk) {
+                    SuppressionStep::Continue => {
+                        self.suppression = Some(sup);
+                        return Ok(());
+                    }
+                    SuppressionStep::Done {
+                        consumed,
+                        pending_quote_byte,
+                    } => {
+                        self.finish_suppression(sup, pending_quote_byte, sink)?;
+                        chunk = &chunk[consumed..];
+                    }
+                }
             }
-            self.buf.drain(..consumed);
-            self.pending = next_pending;
-            chunk = &chunk[take..];
-        }
 
-        if !chunk.is_empty() {
+            if !self.buf.is_empty() {
+                let old_len = self.buf.len();
+                let space = STREAM_HOLDBACK_BYTES - old_len;
+                let take = space.min(chunk.len());
+                if take > 0 {
+                    self.buf.extend_from_slice(&chunk[..take]);
+                    self.metrics.peak_holdback_bytes =
+                        self.metrics.peak_holdback_bytes.max(self.buf.len());
+                }
+
+                match process_window(
+                    &self.rules,
+                    &self.buf,
+                    self.base_offset,
+                    self.prev2,
+                    self.pending.take(),
+                    false,
+                    &mut self.metrics,
+                    sink,
+                )? {
+                    WindowOutcome::Resolved { consumed, pending } => {
+                        self.prev2 = advance_prev2(self.prev2, &self.buf, consumed);
+                        self.base_offset += consumed as u64;
+
+                        if consumed >= old_len && take < chunk.len() {
+                            self.buf.clear();
+                            self.pending = None;
+                            chunk = &chunk[consumed - old_len..];
+                            continue;
+                        }
+                        self.buf.drain(..consumed);
+                        self.pending = pending;
+                        chunk = &chunk[take..];
+                        if chunk.is_empty() {
+                            return Ok(());
+                        }
+                        continue;
+                    }
+                    WindowOutcome::BeginSuppression {
+                        consumed,
+                        mut suppression,
+                    } => match suppression.consume(&self.buf[consumed..]) {
+                        SuppressionStep::Continue => {
+                            zeroize_bytes(&mut self.buf);
+                            self.buf.clear();
+                            self.pending = None;
+                            self.suppression = Some(suppression);
+                            chunk = &chunk[take..];
+                            if chunk.is_empty() {
+                                return Ok(());
+                            }
+                            continue;
+                        }
+                        SuppressionStep::Done {
+                            consumed: sup_c,
+                            pending_quote_byte,
+                        } => {
+                            self.finish_suppression(suppression, pending_quote_byte, sink)?;
+                            let total_c = consumed + sup_c;
+                            if total_c >= old_len && take < chunk.len() {
+                                self.buf.clear();
+                                self.pending = None;
+                                chunk = &chunk[total_c - old_len..];
+                                continue;
+                            }
+                            self.buf.drain(..total_c);
+                            self.pending = None;
+                            chunk = &chunk[take..];
+                            continue;
+                        }
+                    },
+                }
+            }
+
+            if chunk.is_empty() {
+                return Ok(());
+            }
+
             debug_assert!(self.buf.is_empty());
             debug_assert!(self.pending.is_none());
-            let (consumed, next_pending) = process_window(
+            match process_window(
                 &self.rules,
                 chunk,
                 self.base_offset,
@@ -248,22 +749,42 @@ impl StreamCore {
                 false,
                 &mut self.metrics,
                 sink,
-            )?;
-            self.prev2 = advance_prev2(self.prev2, chunk, consumed);
-            self.base_offset += consumed as u64;
-            let tail = &chunk[consumed..];
-            debug_assert!(tail.len() <= STREAM_HOLDBACK_BYTES);
-            self.buf.extend_from_slice(tail);
-            self.metrics.peak_holdback_bytes = self.metrics.peak_holdback_bytes.max(self.buf.len());
-            self.pending = next_pending;
+            )? {
+                WindowOutcome::Resolved { consumed, pending } => {
+                    self.prev2 = advance_prev2(self.prev2, chunk, consumed);
+                    self.base_offset += consumed as u64;
+                    let tail = &chunk[consumed..];
+                    debug_assert!(tail.len() <= STREAM_HOLDBACK_BYTES);
+                    self.buf.extend_from_slice(tail);
+                    self.metrics.peak_holdback_bytes =
+                        self.metrics.peak_holdback_bytes.max(self.buf.len());
+                    self.pending = pending;
+                    return Ok(());
+                }
+                WindowOutcome::BeginSuppression {
+                    consumed,
+                    suppression,
+                } => {
+                    self.suppression = Some(suppression);
+                    chunk = &chunk[consumed..];
+                    continue;
+                }
+            }
         }
-
-        Ok(())
     }
 
     fn finish<S: StreamSink>(&mut self, sink: &mut S) -> Result<(), S::Error> {
-        if !self.buf.is_empty() {
-            let (consumed, _) = process_window(
+        loop {
+            if let Some(mut sup) = self.suppression.take() {
+                let pq = sup.take_pending_quote_at_eof();
+                self.finish_suppression(sup, pq, sink)?;
+            }
+
+            if self.buf.is_empty() {
+                break;
+            }
+
+            match process_window(
                 &self.rules,
                 &self.buf,
                 self.base_offset,
@@ -272,11 +793,31 @@ impl StreamCore {
                 true,
                 &mut self.metrics,
                 sink,
-            )?;
-            self.prev2 = advance_prev2(self.prev2, &self.buf, consumed);
-            self.base_offset += consumed as u64;
-            zeroize_bytes(&mut self.buf);
-            self.buf.clear();
+            )? {
+                WindowOutcome::Resolved { consumed, .. } => {
+                    self.prev2 = advance_prev2(self.prev2, &self.buf, consumed);
+                    self.base_offset += consumed as u64;
+                    zeroize_bytes(&mut self.buf);
+                    self.buf.clear();
+                }
+                WindowOutcome::BeginSuppression {
+                    consumed,
+                    mut suppression,
+                } => match suppression.consume(&self.buf[consumed..]) {
+                    SuppressionStep::Continue => {
+                        zeroize_bytes(&mut self.buf);
+                        self.buf.clear();
+                        self.suppression = Some(suppression);
+                    }
+                    SuppressionStep::Done {
+                        consumed: sup_c,
+                        pending_quote_byte,
+                    } => {
+                        self.finish_suppression(suppression, pending_quote_byte, sink)?;
+                        self.buf.drain(..consumed + sup_c);
+                    }
+                },
+            }
         }
         self.pending = None;
         Ok(())
@@ -289,7 +830,7 @@ impl Drop for StreamCore {
     }
 }
 
-struct FindingsSink<'a>(&'a mut Vec<Finding>);
+pub(crate) struct FindingsSink<'a>(pub(crate) &'a mut Vec<Finding>);
 
 impl StreamSink for FindingsSink<'_> {
     type Error = core::convert::Infallible;
@@ -304,9 +845,163 @@ impl StreamSink for FindingsSink<'_> {
         &mut self,
         finding: Finding,
         _rule_name: &str,
+        _context_key: Option<&str>,
         _matched: &[u8],
     ) -> Result<(), Self::Error> {
         self.0.push(finding);
+        Ok(())
+    }
+
+    #[inline]
+    fn begin_suppression_hmac(&self) -> Option<HmacSha256State> {
+        None
+    }
+
+    #[inline]
+    fn on_suppressed_finding(
+        &mut self,
+        finding: Finding,
+        _rule_name: &str,
+        _context_key: Option<&str>,
+        _digest: Option<[u8; 32]>,
+    ) -> Result<(), Self::Error> {
+        self.0.push(finding);
+        Ok(())
+    }
+}
+
+pub(crate) struct DetailedFindingsSink<'a>(pub(crate) &'a mut Vec<DetailedFinding>);
+
+impl StreamSink for DetailedFindingsSink<'_> {
+    type Error = core::convert::Infallible;
+
+    #[inline]
+    fn on_plain(&mut self, _bytes: &[u8]) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    #[inline]
+    fn on_finding(
+        &mut self,
+        finding: Finding,
+        rule_name: &str,
+        context_key: Option<&str>,
+        _matched: &[u8],
+    ) -> Result<(), Self::Error> {
+        self.0.push(DetailedFinding {
+            finding,
+            rule_name: rule_name.to_string(),
+            context_key: context_key.map(str::to_string),
+        });
+        Ok(())
+    }
+
+    #[inline]
+    fn begin_suppression_hmac(&self) -> Option<HmacSha256State> {
+        None
+    }
+
+    #[inline]
+    fn on_suppressed_finding(
+        &mut self,
+        finding: Finding,
+        rule_name: &str,
+        context_key: Option<&str>,
+        _digest: Option<[u8; 32]>,
+    ) -> Result<(), Self::Error> {
+        self.0.push(DetailedFinding {
+            finding,
+            rule_name: rule_name.to_string(),
+            context_key: context_key.map(str::to_string),
+        });
+        Ok(())
+    }
+}
+
+pub(crate) struct SliceMaskSink<'a> {
+    pub(crate) out: &'a mut Vec<u8>,
+    pub(crate) mask: &'a [u8],
+}
+
+impl StreamSink for SliceMaskSink<'_> {
+    type Error = core::convert::Infallible;
+
+    #[inline]
+    fn on_plain(&mut self, bytes: &[u8]) -> Result<(), Self::Error> {
+        self.out.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    #[inline]
+    fn on_finding(
+        &mut self,
+        _finding: Finding,
+        _rule_name: &str,
+        _context_key: Option<&str>,
+        _matched: &[u8],
+    ) -> Result<(), Self::Error> {
+        self.out.extend_from_slice(self.mask);
+        Ok(())
+    }
+
+    #[inline]
+    fn begin_suppression_hmac(&self) -> Option<HmacSha256State> {
+        None
+    }
+
+    #[inline]
+    fn on_suppressed_finding(
+        &mut self,
+        _finding: Finding,
+        _rule_name: &str,
+        _context_key: Option<&str>,
+        _digest: Option<[u8; 32]>,
+    ) -> Result<(), Self::Error> {
+        self.out.extend_from_slice(self.mask);
+        Ok(())
+    }
+}
+
+pub(crate) struct SlicePolicySink<'a> {
+    pub(crate) out: &'a mut Vec<u8>,
+    pub(crate) policy: &'a RedactionPolicy,
+}
+
+impl StreamSink for SlicePolicySink<'_> {
+    type Error = core::convert::Infallible;
+
+    #[inline]
+    fn on_plain(&mut self, bytes: &[u8]) -> Result<(), Self::Error> {
+        self.out.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    #[inline]
+    fn on_finding(
+        &mut self,
+        _finding: Finding,
+        rule_name: &str,
+        _context_key: Option<&str>,
+        matched: &[u8],
+    ) -> Result<(), Self::Error> {
+        let _ = self.policy.write_replacement(rule_name, matched, self.out);
+        Ok(())
+    }
+
+    #[inline]
+    fn begin_suppression_hmac(&self) -> Option<HmacSha256State> {
+        self.policy.begin_hmac()
+    }
+
+    #[inline]
+    fn on_suppressed_finding(
+        &mut self,
+        _finding: Finding,
+        rule_name: &str,
+        _context_key: Option<&str>,
+        digest: Option<[u8; 32]>,
+    ) -> Result<(), Self::Error> {
+        let _ = self.policy.write_streamed_hmac(rule_name, digest, self.out);
         Ok(())
     }
 }
@@ -321,6 +1016,8 @@ struct ScrubSink<'a, 'b, W: Write> {
     out: &'a mut W,
     policy: &'a ScrubPolicy<'b>,
     findings: &'a mut Vec<Finding>,
+    detailed_enabled: bool,
+    detailed_findings: &'a mut Vec<DetailedFinding>,
 }
 
 impl<W: Write> StreamSink for ScrubSink<'_, '_, W> {
@@ -332,13 +1029,60 @@ impl<W: Write> StreamSink for ScrubSink<'_, '_, W> {
     }
 
     #[inline]
-    fn on_finding(&mut self, finding: Finding, rule_name: &str, matched: &[u8]) -> io::Result<()> {
+    fn on_finding(
+        &mut self,
+        finding: Finding,
+        rule_name: &str,
+        context_key: Option<&str>,
+        matched: &[u8],
+    ) -> io::Result<()> {
         match self.policy {
             ScrubPolicy::BorrowedMask(mask) => self.out.write_all(mask)?,
             ScrubPolicy::OwnedMask(mask) => self.out.write_all(mask)?,
             ScrubPolicy::Policy(policy) => {
                 policy.write_replacement(rule_name, matched, self.out)?;
             }
+        }
+        if self.detailed_enabled {
+            self.detailed_findings.push(DetailedFinding {
+                finding: finding.clone(),
+                rule_name: rule_name.to_string(),
+                context_key: context_key.map(str::to_string),
+            });
+        }
+        self.findings.push(finding);
+        Ok(())
+    }
+
+    #[inline]
+    fn begin_suppression_hmac(&self) -> Option<HmacSha256State> {
+        match self.policy {
+            ScrubPolicy::BorrowedMask(_) | ScrubPolicy::OwnedMask(_) => None,
+            ScrubPolicy::Policy(policy) => policy.begin_hmac(),
+        }
+    }
+
+    #[inline]
+    fn on_suppressed_finding(
+        &mut self,
+        finding: Finding,
+        rule_name: &str,
+        context_key: Option<&str>,
+        digest: Option<[u8; 32]>,
+    ) -> io::Result<()> {
+        match self.policy {
+            ScrubPolicy::BorrowedMask(mask) => self.out.write_all(mask)?,
+            ScrubPolicy::OwnedMask(mask) => self.out.write_all(mask)?,
+            ScrubPolicy::Policy(policy) => {
+                policy.write_streamed_hmac(rule_name, digest, self.out)?;
+            }
+        }
+        if self.detailed_enabled {
+            self.detailed_findings.push(DetailedFinding {
+                finding: finding.clone(),
+                rule_name: rule_name.to_string(),
+                context_key: context_key.map(str::to_string),
+            });
         }
         self.findings.push(finding);
         Ok(())
@@ -402,6 +1146,8 @@ pub struct StreamScrubber<'a, W: Write> {
     out: W,
     policy: ScrubPolicy<'a>,
     findings: Vec<Finding>,
+    detailed_enabled: bool,
+    detailed_findings: Vec<DetailedFinding>,
     poisoned: bool,
 }
 
@@ -412,8 +1158,18 @@ impl<'a, W: Write> StreamScrubber<'a, W> {
             out,
             policy,
             findings: Vec::new(),
+            detailed_enabled: false,
+            detailed_findings: Vec::new(),
             poisoned: false,
         }
+    }
+
+    /// Enables or disables collection of [`DetailedFinding`] records (with
+    /// resolved custom rule names and contextual keys). Disabled by default
+    /// so hot paths allocate zero `String`s.
+    pub fn with_detailed_findings(mut self, enabled: bool) -> Self {
+        self.detailed_enabled = enabled;
+        self
     }
 
     fn poisoned_error() -> io::Error {
@@ -433,6 +1189,8 @@ impl<'a, W: Write> StreamScrubber<'a, W> {
             out: &mut self.out,
             policy: &self.policy,
             findings: &mut self.findings,
+            detailed_enabled: self.detailed_enabled,
+            detailed_findings: &mut self.detailed_findings,
         };
         if let Err(err) = self.core.push_chunk(chunk, &mut sink) {
             self.poisoned = true;
@@ -448,6 +1206,12 @@ impl<'a, W: Write> StreamScrubber<'a, W> {
         core::mem::take(&mut self.findings)
     }
 
+    /// Drains [`DetailedFinding`] records accumulated since the previous drain
+    /// (populated only when [`Self::with_detailed_findings`] was enabled).
+    pub fn drain_detailed_findings(&mut self) -> Vec<DetailedFinding> {
+        core::mem::take(&mut self.detailed_findings)
+    }
+
     /// Signals EOF, flushes the remaining holdback buffer to `out`, and returns
     /// `(out, findings)`.
     pub fn finish(mut self) -> io::Result<(W, Vec<Finding>)> {
@@ -458,6 +1222,8 @@ impl<'a, W: Write> StreamScrubber<'a, W> {
             out: &mut self.out,
             policy: &self.policy,
             findings: &mut self.findings,
+            detailed_enabled: self.detailed_enabled,
+            detailed_findings: &mut self.detailed_findings,
         };
         if let Err(err) = self.core.finish(&mut sink) {
             self.poisoned = true;

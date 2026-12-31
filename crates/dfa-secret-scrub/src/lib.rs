@@ -3,13 +3,15 @@
 //! Combines SIMD `Aho-Corasick` prefix prefiltering, precompiled non-backtracking
 //! deterministic finite automata, bounded-memory holdback carry across arbitrary
 //! chunk splits, structural checksum validators (`CRC32`-Base62, `Luhn`,
-//! Binary V2 Macaroon, and `JWT` JSON header inspection), and configurable
-//! redaction policies (static masks, rule-tagged masks, and keyed `HMAC-SHA256`
-//! correlation placeholders).
+//! Binary V2 Macaroon, and `JWT` JSON header inspection), fail-closed contextual
+//! redaction (JSON, KV/logfmt, HTTP headers, URL queries, and PEM blocks), and
+//! configurable redaction policies (static masks, rule-tagged masks, and keyed
+//! `HMAC-SHA256` correlation placeholders).
 
 #![forbid(unsafe_code)]
 
 mod boundaries;
+mod context;
 mod crypto;
 mod custom;
 mod decode;
@@ -22,15 +24,18 @@ use core::ops::Range;
 use std::io::Write;
 use std::sync::Arc;
 
+pub use crate::context::{ContextConfig, MAX_PEM_SUPPRESSION_BYTES};
 pub use crate::crypto::ZeroizingKey;
 pub use crate::custom::{BoundaryMode, CompileError, CompileLimits, CustomRuleSpec, EngineBuilder};
 pub use crate::redact::{RedactionError, RedactionMode, RedactionPolicy};
-use crate::rules::{CandidateEval, CompiledRuleset};
-use crate::stream::ScrubPolicy;
+use crate::rules::CompiledRuleset;
+use crate::stream::{
+    run_slice, DetailedFindingsSink, FindingsSink, ScrubPolicy, SliceMaskSink, SlicePolicySink,
+};
 pub use crate::stream::{StreamMetrics, StreamScanner, StreamScrubber};
 
-/// Maximum byte length of any single finding enforced identically in slice and
-/// streaming modes.
+/// Maximum byte length of any single DFA finding enforced identically in slice
+/// and streaming modes.
 pub const MAX_FINDING_BYTES: usize = 1024;
 
 /// Bounded holdback buffer capacity (`2 * MAX_FINDING_BYTES`) for streaming scan
@@ -60,6 +65,8 @@ pub enum RuleKind {
     JwtThreeSegment,
     /// 13..=19 digit payment card number passing Luhn mod-10 and non-test IIN checks.
     PaymentCardLuhn,
+    /// Contextual structured credential (JSON, KV/logfmt, HTTP header, URL query, or PEM block).
+    ContextualField,
     /// User-defined non-backtracking DFA rule (`0..64`, ABI id `16 + idx`).
     Custom(u8),
 }
@@ -76,11 +83,13 @@ impl RuleKind {
             Self::PypiMacaroonToken => "PypiMacaroonToken",
             Self::JwtThreeSegment => "JwtThreeSegment",
             Self::PaymentCardLuhn => "PaymentCardLuhn",
+            Self::ContextualField => "ContextualField",
             Self::Custom(_) => "CustomRule",
         }
     }
 
-    /// Compact numeric identifier (`0..=7` built-in, `16..=79` custom) for binary ABI encodings.
+    /// Compact numeric identifier (`0..=7` built-in, `8` contextual, `16..=79` custom)
+    /// for binary ABI encodings.
     pub const fn id(self) -> u8 {
         match self {
             Self::GithubCrc32Token => 0,
@@ -91,6 +100,7 @@ impl RuleKind {
             Self::PypiMacaroonToken => 5,
             Self::JwtThreeSegment => 6,
             Self::PaymentCardLuhn => 7,
+            Self::ContextualField => 8,
             Self::Custom(idx) => 16u8.saturating_add(idx),
         }
     }
@@ -106,7 +116,7 @@ impl RuleKind {
             Self::PypiMacaroonToken => Some(5),
             Self::JwtThreeSegment => Some(6),
             Self::PaymentCardLuhn => Some(7),
-            Self::Custom(_) => None,
+            Self::ContextualField | Self::Custom(_) => None,
         }
     }
 }
@@ -122,6 +132,18 @@ pub struct Finding {
     pub checksum_verified: bool,
 }
 
+/// Enriched finding carrying resolved custom rule names and optional contextual
+/// key metadata (never contains raw secret bytes).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DetailedFinding {
+    /// Core byte-range and rule classification finding.
+    pub finding: Finding,
+    /// Canonical rule name (including user-defined custom rule names).
+    pub rule_name: String,
+    /// Matched contextual key name when triggered via structured contextual parsing.
+    pub context_key: Option<String>,
+}
+
 /// Compiled prefilter and non-backtracking DFA secret detection engine.
 ///
 /// Cloning an [`Engine`] is cheap (`Arc`-shared compiled automata).
@@ -134,6 +156,7 @@ impl core::fmt::Debug for Engine {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Engine")
             .field("rule_count", &self.inner.rules.len())
+            .field("contextual_enabled", &self.inner.context.is_some())
             .finish()
     }
 }
@@ -156,9 +179,20 @@ impl Engine {
         EngineBuilder::with_defaults()
     }
 
-    /// Builds the default compiled ruleset covering all built-in [`RuleKind`] variants.
+    /// Builds the default compiled ruleset covering all built-in prefix/SWAR rules
+    /// (contextual redaction disabled; preserves `v0.1.0` findings and throughput).
     pub fn default_ruleset() -> Self {
         Self::from_compiled(CompiledRuleset::build_default())
+    }
+
+    /// Builds the strict ruleset combining all 8 built-in rules with fail-closed
+    /// contextual redaction (`ContextConfig::default()`, 16 default keys,
+    /// `min_value_len = 1`, JSON/KV/Header/Query/PEM support).
+    pub fn strict_ruleset() -> Self {
+        Self::builder()
+            .with_context_config(ContextConfig::default())
+            .build()
+            .expect("default strict ruleset must compile")
     }
 
     /// Resolves the canonical display name for `kind`, returning the user-defined
@@ -183,111 +217,40 @@ impl Engine {
     /// findings and deterministic [`StreamMetrics`] work counters.
     pub fn scan_slice_with_metrics(&self, input: &[u8]) -> (Vec<Finding>, StreamMetrics) {
         let mut findings = Vec::new();
-        let mut metrics = StreamMetrics {
-            bytes_scanned: input.len() as u64,
-            ..StreamMetrics::default()
-        };
-        let mut scanner = self.inner.window_scanner(input, [None, None]);
-        let mut pos = 0usize;
-        while pos < input.len() {
-            let Some(hit) = scanner.next_candidate(pos) else {
-                break;
-            };
-            match self.inner.eval_candidate(
-                hit,
-                input,
-                [None, None],
-                true,
-                &mut metrics.dfa_transitions,
-            ) {
-                CandidateEval::Match {
-                    end,
-                    checksum_verified,
-                } => {
-                    findings.push(Finding {
-                        rule: hit.kind,
-                        byte_range: (hit.pos as u64)..(end as u64),
-                        checksum_verified,
-                    });
-                    metrics.findings_count += 1;
-                    metrics.bytes_redacted += (end - hit.pos) as u64;
-                    pos = end;
-                }
-                CandidateEval::NoMatch | CandidateEval::NeedMoreBytes(_) => {
-                    pos = hit.pos + 1;
-                }
-            }
-        }
-        metrics.prefilter_hits = scanner.prefilter_hits();
+        let mut sink = FindingsSink(&mut findings);
+        let Ok(metrics) = run_slice(&self.inner, input, &mut sink);
         (findings, metrics)
+    }
+
+    /// Scans `input` in linear `O(n)` time and returns [`DetailedFinding`] records
+    /// with resolved custom rule names and optional contextual key names.
+    pub fn scan_slice_detailed(&self, input: &[u8]) -> Vec<DetailedFinding> {
+        let mut findings = Vec::new();
+        let mut sink = DetailedFindingsSink(&mut findings);
+        let Ok(_) = run_slice(&self.inner, input, &mut sink);
+        findings
     }
 
     /// Scans `input` in linear `O(n)` time and replaces every verified finding
     /// with `replacement`.
     pub fn scrub_slice(&self, input: &[u8], replacement: &[u8]) -> Vec<u8> {
         let mut out = Vec::with_capacity(input.len());
-        let mut scanner = self.inner.window_scanner(input, [None, None]);
-        let mut emitted = 0usize;
-        let mut pos = 0usize;
-        let mut transitions = 0u64;
-
-        while pos < input.len() {
-            let Some(hit) = scanner.next_candidate(pos) else {
-                break;
-            };
-            match self
-                .inner
-                .eval_candidate(hit, input, [None, None], true, &mut transitions)
-            {
-                CandidateEval::Match { end, .. } => {
-                    out.extend_from_slice(&input[emitted..hit.pos]);
-                    out.extend_from_slice(replacement);
-                    emitted = end;
-                    pos = end;
-                }
-                CandidateEval::NoMatch | CandidateEval::NeedMoreBytes(_) => {
-                    pos = hit.pos + 1;
-                }
-            }
-        }
-
-        out.extend_from_slice(&input[emitted..]);
+        let mut sink = SliceMaskSink {
+            out: &mut out,
+            mask: replacement,
+        };
+        let Ok(_) = run_slice(&self.inner, input, &mut sink);
         out
     }
 
     /// Scans `input` in linear `O(n)` time and applies `policy` to every verified finding.
     pub fn scrub_slice_with_policy(&self, input: &[u8], policy: &RedactionPolicy) -> Vec<u8> {
         let mut out = Vec::with_capacity(input.len());
-        let mut scanner = self.inner.window_scanner(input, [None, None]);
-        let mut emitted = 0usize;
-        let mut pos = 0usize;
-        let mut transitions = 0u64;
-
-        while pos < input.len() {
-            let Some(hit) = scanner.next_candidate(pos) else {
-                break;
-            };
-            match self
-                .inner
-                .eval_candidate(hit, input, [None, None], true, &mut transitions)
-            {
-                CandidateEval::Match { end, .. } => {
-                    out.extend_from_slice(&input[emitted..hit.pos]);
-                    let _ = policy.write_replacement(
-                        self.inner.rule_name(hit.kind),
-                        &input[hit.pos..end],
-                        &mut out,
-                    );
-                    emitted = end;
-                    pos = end;
-                }
-                CandidateEval::NoMatch | CandidateEval::NeedMoreBytes(_) => {
-                    pos = hit.pos + 1;
-                }
-            }
-        }
-
-        out.extend_from_slice(&input[emitted..]);
+        let mut sink = SlicePolicySink {
+            out: &mut out,
+            policy,
+        };
+        let Ok(_) = run_slice(&self.inner, input, &mut sink);
         out
     }
 

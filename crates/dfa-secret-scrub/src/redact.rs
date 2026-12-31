@@ -180,7 +180,6 @@ impl RedactionPolicy {
     /// Starts an incremental `HMAC-SHA256` computation when this policy uses
     /// [`RedactionMode::HmacSha256Placeholder`], or returns `None` otherwise.
     #[inline]
-    #[allow(dead_code)]
     pub(crate) fn begin_hmac(&self) -> Option<HmacSha256State> {
         match self.inner.as_ref() {
             RedactionMode::HmacSha256Placeholder { key, .. } => {
@@ -228,7 +227,6 @@ impl RedactionPolicy {
 
     /// Writes the replacement for an incrementally suppressed value using an
     /// optional finalized streaming HMAC digest.
-    #[allow(dead_code)]
     pub(crate) fn write_streamed_hmac(
         &self,
         rule_name: &str,

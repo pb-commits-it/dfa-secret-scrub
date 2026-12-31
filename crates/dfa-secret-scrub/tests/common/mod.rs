@@ -196,3 +196,45 @@ pub fn synth_luhn_card_seeded(
         _ => raw,
     }
 }
+
+/// Runtime synthesizer for neutral opaque credential values (zero high-entropy literals in source).
+pub fn synth_opaque_secret(len: usize, seed: u32) -> String {
+    let mut x = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+    let mut out = String::with_capacity(len);
+    for _ in 0..len {
+        x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        out.push(BASE62[((x >> 16) % 62) as usize] as char);
+    }
+    out
+}
+
+/// Runtime synthesizer for PEM-formatted multi-line blocks (armor lines assembled in RAM).
+/// With `body_lines = 26` and `line_len = 64`, produces a 28-line `>= 1,704`-byte RSA-2048-sized PEM.
+pub fn synth_pem_block(label: &str, body_lines: usize, line_len: usize, line_sep: &str) -> String {
+    let dashes = "-".repeat(5);
+    let begin = format!("{dashes}BEGIN {label}{dashes}");
+    let end = format!("{dashes}END {label}{dashes}");
+    let mut out = String::with_capacity(begin.len() + end.len() + body_lines * (line_len + 2) + 8);
+    out.push_str(&begin);
+    out.push_str(line_sep);
+    let b64 = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    for row in 0..body_lines {
+        for col in 0..line_len {
+            let idx = (row * 31 + col * 17 + 9) % b64.len();
+            out.push(b64[idx] as char);
+        }
+        out.push_str(line_sep);
+    }
+    out.push_str(&end);
+    out
+}
+
+/// Runtime assembler for `"key": "value"` JSON field pairs.
+pub fn synth_json_field(key: &str, value: &str) -> String {
+    format!("\"{key}\": \"{value}\"")
+}
+
+/// Runtime assembler for `key<sep>value` KV or header pairs.
+pub fn synth_kv_pair(key: &str, sep: &str, value: &str) -> String {
+    format!("{key}{sep}{value}")
+}

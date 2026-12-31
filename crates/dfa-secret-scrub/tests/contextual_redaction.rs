@@ -1,0 +1,771 @@
+//! Comprehensive integration and property tests for fail-closed contextual
+//! redaction across JSON, KV/logfmt, HTTP Authorization headers, URL queries,
+//! and multi-line / single-line PEM blocks.
+//! All secret values and PEM armor headers are synthesized in RAM at runtime.
+
+mod common;
+
+use common::{
+    synth_crc32_token, synth_json_field, synth_kv_pair, synth_opaque_secret, synth_pem_block,
+};
+use dfa_secret_scrub::{
+    BoundaryMode, CompileError, ContextConfig, CustomRuleSpec, Engine, RedactionPolicy, RuleKind,
+    MAX_PEM_SUPPRESSION_BYTES, STREAM_HOLDBACK_BYTES,
+};
+use proptest::prelude::*;
+
+fn run_stream_with_policy(
+    engine: &Engine,
+    input: &[u8],
+    splits: &[usize],
+    policy: &RedactionPolicy,
+) -> (Vec<dfa_secret_scrub::Finding>, Vec<u8>) {
+    let mut scrubber = engine.stream_scrubber_with_policy(Vec::<u8>::new(), policy.clone());
+    let mut pos = 0usize;
+    let mut idx = 0usize;
+    while pos < input.len() {
+        let sz = splits[idx % splits.len()];
+        idx += 1;
+        let end = (pos + sz).min(input.len());
+        scrubber.write_chunk(&input[pos..end]).expect("write");
+        assert!(scrubber.buffered_len() <= STREAM_HOLDBACK_BYTES);
+        assert!(scrubber.buffer_capacity() <= STREAM_HOLDBACK_BYTES);
+        pos = end;
+    }
+    let (out, findings) = scrubber.finish().expect("finish");
+    (findings, out)
+}
+
+fn assert_one_byte_parity_and_zero_bleed(engine: &Engine, input: &[u8], policy: &RedactionPolicy) {
+    let expected_findings = engine.scan_slice(input);
+    let expected_scrubbed = engine.scrub_slice_with_policy(input, policy);
+
+    let mut scanner = engine.stream_scanner();
+    let mut scrubber = engine.stream_scrubber_with_policy(Vec::<u8>::new(), policy.clone());
+    let mut scan_findings = Vec::new();
+    let mut prev_flushed = 0usize;
+
+    for (i, byte) in input.chunks(1).enumerate() {
+        scan_findings.extend(scanner.push_chunk(byte));
+        scrubber.write_chunk(byte).expect("write");
+        assert!(scanner.buffered_len() <= STREAM_HOLDBACK_BYTES);
+        assert!(scrubber.buffered_len() <= STREAM_HOLDBACK_BYTES);
+        let flushed = scrubber.writer_ref();
+        assert!(
+            flushed.len() <= expected_scrubbed.len(),
+            "flushed len {} > expected {} at byte {i}",
+            flushed.len(),
+            expected_scrubbed.len()
+        );
+        assert_eq!(
+            &flushed[prev_flushed..],
+            &expected_scrubbed[prev_flushed..flushed.len()],
+            "premature prefix bleed at byte {i}"
+        );
+        prev_flushed = flushed.len();
+    }
+    scan_findings.extend(scanner.finish());
+    let (stream_out, stream_findings) = scrubber.finish().expect("finish");
+    assert_eq!(scan_findings, expected_findings);
+    assert_eq!(stream_findings, expected_findings);
+    assert_eq!(stream_out, expected_scrubbed);
+}
+
+fn synth_hmac_policy(seed: u8) -> RedactionPolicy {
+    let key: Vec<u8> = (0u8..32)
+        .map(|i| seed.wrapping_add(i.wrapping_mul(31)).wrapping_add(9))
+        .collect();
+    RedactionPolicy::hmac_sha256(key).expect("32-byte key")
+}
+
+/// Minimal strict RFC 8259 JSON syntax validator (zero external dependencies)
+/// used to prove scrubbed JSON outputs remain structurally valid JSON.
+fn is_valid_json(bytes: &[u8]) -> bool {
+    struct P<'a> {
+        b: &'a [u8],
+        i: usize,
+    }
+    impl P<'_> {
+        fn ws(&mut self) {
+            while let Some(&c) = self.b.get(self.i) {
+                if matches!(c, b' ' | b'\t' | b'\r' | b'\n') {
+                    self.i += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        fn str_val(&mut self) -> bool {
+            if self.b.get(self.i) != Some(&b'"') {
+                return false;
+            }
+            self.i += 1;
+            while let Some(&c) = self.b.get(self.i) {
+                self.i += 1;
+                match c {
+                    b'"' => return true,
+                    b'\\' => {
+                        let Some(&e) = self.b.get(self.i) else {
+                            return false;
+                        };
+                        self.i += 1;
+                        if e == b'u' {
+                            for _ in 0..4 {
+                                let Some(&h) = self.b.get(self.i) else {
+                                    return false;
+                                };
+                                if !h.is_ascii_hexdigit() {
+                                    return false;
+                                }
+                                self.i += 1;
+                            }
+                        } else if !matches!(
+                            e,
+                            b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't'
+                        ) {
+                            return false;
+                        }
+                    }
+                    0x00..=0x1F => return false,
+                    _ => {}
+                }
+            }
+            false
+        }
+        fn val(&mut self, depth: u8) -> bool {
+            if depth > 16 {
+                return false;
+            }
+            self.ws();
+            match self.b.get(self.i) {
+                Some(b'"') => self.str_val(),
+                Some(b'{') => {
+                    self.i += 1;
+                    self.ws();
+                    if self.b.get(self.i) == Some(&b'}') {
+                        self.i += 1;
+                        return true;
+                    }
+                    loop {
+                        self.ws();
+                        if !self.str_val() {
+                            return false;
+                        }
+                        self.ws();
+                        if self.b.get(self.i) != Some(&b':') {
+                            return false;
+                        }
+                        self.i += 1;
+                        if !self.val(depth + 1) {
+                            return false;
+                        }
+                        self.ws();
+                        match self.b.get(self.i) {
+                            Some(b',') => self.i += 1,
+                            Some(b'}') => {
+                                self.i += 1;
+                                return true;
+                            }
+                            _ => return false,
+                        }
+                    }
+                }
+                Some(b'[') => {
+                    self.i += 1;
+                    self.ws();
+                    if self.b.get(self.i) == Some(&b']') {
+                        self.i += 1;
+                        return true;
+                    }
+                    loop {
+                        if !self.val(depth + 1) {
+                            return false;
+                        }
+                        self.ws();
+                        match self.b.get(self.i) {
+                            Some(b',') => self.i += 1,
+                            Some(b']') => {
+                                self.i += 1;
+                                return true;
+                            }
+                            _ => return false,
+                        }
+                    }
+                }
+                Some(b't') if self.b.get(self.i..self.i + 4) == Some(b"true") => {
+                    self.i += 4;
+                    true
+                }
+                Some(b'f') if self.b.get(self.i..self.i + 5) == Some(b"false") => {
+                    self.i += 5;
+                    true
+                }
+                Some(b'n') if self.b.get(self.i..self.i + 4) == Some(b"null") => {
+                    self.i += 4;
+                    true
+                }
+                Some(b'-' | b'0'..=b'9') => {
+                    if self.b.get(self.i) == Some(&b'-') {
+                        self.i += 1;
+                    }
+                    if !self.b.get(self.i).is_some_and(u8::is_ascii_digit) {
+                        return false;
+                    }
+                    while self.b.get(self.i).is_some_and(u8::is_ascii_digit) {
+                        self.i += 1;
+                    }
+                    if self.b.get(self.i) == Some(&b'.') {
+                        self.i += 1;
+                        if !self.b.get(self.i).is_some_and(u8::is_ascii_digit) {
+                            return false;
+                        }
+                        while self.b.get(self.i).is_some_and(u8::is_ascii_digit) {
+                            self.i += 1;
+                        }
+                    }
+                    true
+                }
+                _ => false,
+            }
+        }
+    }
+    let mut p = P { b: bytes, i: 0 };
+    if !p.val(0) {
+        return false;
+    }
+    p.ws();
+    p.i == bytes.len()
+}
+
+#[test]
+fn unified_trigger_validation_rejects_overlapping_and_digit_colliding_keys() {
+    // 1. Overlapping contextual key (`pass` vs default `password`).
+    let mut cfg = ContextConfig::default();
+    cfg.keys.push(b"pass".to_vec());
+    let err = Engine::builder()
+        .with_context_config(cfg)
+        .build()
+        .unwrap_err();
+    assert!(
+        matches!(err, CompileError::OverlappingTrigger { .. }),
+        "expected OverlappingTrigger for pass+password, got {err:?}"
+    );
+
+    // 2. Contextual key overlapping built-in prefix (`npm_token` vs `npm_`).
+    let mut cfg = ContextConfig::default();
+    cfg.keys.push(b"npm_token".to_vec());
+    let err = Engine::builder()
+        .with_context_config(cfg)
+        .build()
+        .unwrap_err();
+    assert!(
+        matches!(err, CompileError::OverlappingTrigger { .. }),
+        "expected OverlappingTrigger for npm_token+npm_, got {err:?}"
+    );
+
+    // 3. Case-folded overlap (`akia_secret` vs built-in `AKIA`).
+    let mut cfg = ContextConfig::default();
+    cfg.keys.push(b"akia_secret".to_vec());
+    let err = Engine::builder()
+        .with_context_config(cfg)
+        .build()
+        .unwrap_err();
+    assert!(
+        matches!(err, CompileError::OverlappingTrigger { .. }),
+        "expected OverlappingTrigger for akia_secret+AKIA, got {err:?}"
+    );
+
+    // 4. Digit invariant collisions (`key_4567`, `453`).
+    for bad_key in [b"key_4567".as_slice(), b"453"] {
+        let mut cfg = ContextConfig::default();
+        cfg.keys.push(bad_key.to_vec());
+        let err = Engine::builder()
+            .with_context_config(cfg)
+            .build()
+            .unwrap_err();
+        assert!(
+            matches!(err, CompileError::DigitPrefixCollision { .. }),
+            "expected DigitPrefixCollision for {:?}, got {err:?}",
+            String::from_utf8_lossy(bad_key)
+        );
+    }
+
+    // 5. Suffix-sharing keys (`token` alongside `access_token`) are ACCEPTED cleanly.
+    let mut cfg = ContextConfig::default();
+    cfg.keys.push(b"token".to_vec());
+    let engine = Engine::builder()
+        .with_context_config(cfg)
+        .build()
+        .expect("token + access_token must compile");
+
+    // Verify exact-span specificity promotion, sub-span subsumption, and failed key + built-in token.
+    let gh = synth_crc32_token(*b"ghp_", 404);
+    let json = format!(
+        "{{{},{},{}}}",
+        synth_json_field("token", &gh),
+        synth_json_field("access_token", &format!("{gh} extra_suffix")),
+        synth_json_field("password", "null")
+    ) + &format!(" trailing={gh}");
+
+    let detailed = engine.scan_slice_detailed(json.as_bytes());
+    assert_eq!(detailed.len(), 3);
+    assert_eq!(detailed[0].finding.rule, RuleKind::GithubCrc32Token);
+    assert!(detailed[0].finding.checksum_verified);
+    assert_eq!(detailed[0].context_key.as_deref(), Some("token"));
+
+    assert_eq!(detailed[1].finding.rule, RuleKind::ContextualField);
+    assert!(!detailed[1].finding.checksum_verified);
+    assert_eq!(detailed[1].context_key.as_deref(), Some("access_token"));
+
+    assert_eq!(detailed[2].finding.rule, RuleKind::GithubCrc32Token);
+    assert!(detailed[2].context_key.is_none());
+
+    let policy = RedactionPolicy::rule_tagged();
+    assert_one_byte_parity_and_zero_bleed(&engine, json.as_bytes(), &policy);
+}
+
+#[test]
+fn rsa_2048_pem_json_escaped_raw_multiline_and_every_trailer_split_offset() {
+    let engine = Engine::strict_ruleset();
+    let policy_mask = RedactionPolicy::static_mask(b"[REDACTED]").expect("mask");
+    let policy_hmac = synth_hmac_policy(0x42);
+
+    let pk = ["PRIVATE", "KEY"].join(" ");
+    let rsa_label = format!("RSA {pk}");
+    let ec_label = format!("EC {pk}");
+
+    // 1. RSA-2048-sized 28-line PEM (>= 1,704 B) in JSON-escaped format.
+    let pem_json_escaped = synth_pem_block(&rsa_label, 26, 64, "\\n");
+    assert!(pem_json_escaped.len() >= 1704);
+    let json_payload = format!("{{{}}}", synth_json_field("private_key", &pem_json_escaped));
+    let scrubbed_json = engine.scrub_slice_with_policy(json_payload.as_bytes(), &policy_mask);
+    assert!(
+        is_valid_json(&scrubbed_json),
+        "scrubbed JSON-escaped PEM must remain valid JSON: {}",
+        String::from_utf8_lossy(&scrubbed_json)
+    );
+    assert!(
+        !scrubbed_json
+            .windows(16)
+            .any(|w| w == &pem_json_escaped.as_bytes()[36..52]),
+        "key body leaked in JSON-escaped PEM"
+    );
+    assert_one_byte_parity_and_zero_bleed(&engine, json_payload.as_bytes(), &policy_mask);
+    assert_one_byte_parity_and_zero_bleed(&engine, json_payload.as_bytes(), &policy_hmac);
+
+    // 2. RSA-2048-sized 28-line raw multi-line PEM in KV format.
+    let pem_raw = synth_pem_block(&rsa_label, 26, 64, "\n");
+    assert!(pem_raw.len() >= 1704);
+    let raw_kv = format!(
+        "lead=ok {}\ntrail=ok\n",
+        synth_kv_pair("private_key", "=", &pem_raw)
+    );
+    let findings = engine.scan_slice(raw_kv.as_bytes());
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0].rule, RuleKind::ContextualField);
+    assert_eq!(
+        (findings[0].byte_range.end - findings[0].byte_range.start) as usize,
+        pem_raw.len()
+    );
+    let scrubbed_raw = engine.scrub_slice_with_policy(raw_kv.as_bytes(), &policy_mask);
+    assert_eq!(
+        String::from_utf8(scrubbed_raw.clone()).expect("utf8"),
+        "lead=ok private_key=[REDACTED]\ntrail=ok\n"
+    );
+    assert_one_byte_parity_and_zero_bleed(&engine, raw_kv.as_bytes(), &policy_mask);
+    assert_one_byte_parity_and_zero_bleed(&engine, raw_kv.as_bytes(), &policy_hmac);
+
+    // 3. Split the 28-line PEM's END trailer at EVERY SINGLE byte offset (2-chunk splits).
+    let trailer = format!("{}END {rsa_label}{}", "-".repeat(5), "-".repeat(5));
+    let trailer_start = raw_kv.find(&trailer).expect("trailer offset");
+    for split_at in trailer_start..=(trailer_start + trailer.len()) {
+        let mut scrubber =
+            engine.stream_scrubber_with_policy(Vec::<u8>::new(), policy_hmac.clone());
+        scrubber
+            .write_chunk(&raw_kv.as_bytes()[..split_at])
+            .expect("c1");
+        assert!(scrubber.buffered_len() <= STREAM_HOLDBACK_BYTES);
+        scrubber
+            .write_chunk(&raw_kv.as_bytes()[split_at..])
+            .expect("c2");
+        let (out, f) = scrubber.finish().expect("finish");
+        assert_eq!(f, findings, "trailer split mismatch at offset {split_at}");
+        assert_eq!(
+            out,
+            engine.scrub_slice_with_policy(raw_kv.as_bytes(), &policy_hmac),
+            "trailer split bytes mismatch at offset {split_at}"
+        );
+    }
+
+    // 4. JSON-string PEM written with unescaped raw newlines must be fully redacted!
+    let json_raw_nl = format!("{{\"private_key\":\"{pem_raw}\",\"ok\":true}}");
+    let scrubbed_raw_nl = engine.scrub_slice_with_policy(json_raw_nl.as_bytes(), &policy_mask);
+    assert_eq!(
+        String::from_utf8(scrubbed_raw_nl).expect("utf8"),
+        r#"{"private_key":"[REDACTED]","ok":true}"#
+    );
+    assert_one_byte_parity_and_zero_bleed(&engine, json_raw_nl.as_bytes(), &policy_mask);
+
+    // 4b. Flattened single-line PEM with spaces & overlapping dashes before END trailer (KMP fallback).
+    let dashes = "-".repeat(5);
+    let flat_body: String = (0u8..16)
+        .map(|n| char::from_digit(u32::from(n), 16).expect("hex"))
+        .collect();
+    let flat_pem = format!(
+        "{dashes}BEGIN {ec_label}{dashes} MIIB{flat_body} --- {dashes}{dashes}END {ec_label}{dashes}"
+    );
+    let flat_log = format!(
+        "a=1 {} next=ok\n",
+        synth_kv_pair("private_key", "=", &flat_pem)
+    );
+    let out_flat = engine.scrub_slice_with_policy(flat_log.as_bytes(), &policy_mask);
+    assert_eq!(
+        String::from_utf8(out_flat).expect("utf8"),
+        "a=1 private_key=[REDACTED] next=ok\n"
+    );
+    assert_one_byte_parity_and_zero_bleed(&engine, flat_log.as_bytes(), &policy_mask);
+
+    // 4c. Streaming DetailedFinding collection via with_detailed_findings + drain_detailed_findings.
+    let mut det_scrubber = engine
+        .stream_scrubber_with_policy(Vec::<u8>::new(), policy_mask.clone())
+        .with_detailed_findings(true);
+    let mut det_all = Vec::new();
+    for chunk in raw_kv.as_bytes().chunks(37) {
+        det_scrubber.write_chunk(chunk).expect("write");
+        det_all.extend(det_scrubber.drain_detailed_findings());
+    }
+    let _ = det_scrubber.finish().expect("finish");
+    assert_eq!(det_all.len(), 1);
+    assert_eq!(det_all[0].rule_name, "ContextualField");
+    assert_eq!(det_all[0].context_key.as_deref(), Some("private_key"));
+
+    // 5. Escapes \" and \\ straddling the 1,024-byte handoff boundary.
+    for pad_len in [1022usize, 1023, 1024, 1025] {
+        let pad = "a".repeat(pad_len);
+        let case_esc_quote = format!("{{\"password\":\"{pad}\\\"tail\",\"ok\":1}}");
+        let case_esc_bs = format!("{{\"password\":\"{pad}\\\\\",\"ok\":1}}");
+        for case in [case_esc_quote, case_esc_bs] {
+            let out = engine.scrub_slice_with_policy(case.as_bytes(), &policy_mask);
+            assert!(
+                is_valid_json(&out),
+                "handoff escape case failed JSON validation (pad={pad_len}): {}",
+                String::from_utf8_lossy(&out)
+            );
+            assert_eq!(
+                String::from_utf8(out).expect("utf8"),
+                r#"{"password":"[REDACTED]","ok":1}"#
+            );
+            assert_one_byte_parity_and_zero_bleed(&engine, case.as_bytes(), &policy_hmac);
+        }
+    }
+}
+
+#[test]
+fn authorization_headers_all_schemes_separators_and_spacing_redact_full_line() {
+    let engine = Engine::strict_ruleset();
+    let policy = RedactionPolicy::static_mask(b"[REDACTED]").expect("mask");
+    let cred = synth_opaque_secret(28, 77);
+    let cred2 = synth_opaque_secret(24, 88);
+
+    let cases = [
+        (
+            format!("Authorization: Basic {cred}\r\nHost: example.com\r\n"),
+            "Authorization: [REDACTED]\r\nHost: example.com\r\n",
+        ),
+        (
+            format!("Authorization:Basic {cred}\nHost: example.com\n"),
+            "Authorization:[REDACTED]\nHost: example.com\n",
+        ),
+        (
+            format!("authorization=Basic {cred} {cred2}\nnext=1\n"),
+            "authorization=[REDACTED]\nnext=1\n",
+        ),
+        (
+            format!("Authorization: Digest username=\"u\", response=\"{cred}\"\r\nX: 1\r\n"),
+            "Authorization: [REDACTED]\r\nX: 1\r\n",
+        ),
+        (
+            format!("Authorization: Token {cred}\n"),
+            "Authorization: [REDACTED]\n",
+        ),
+        (
+            format!("Authorization: AWS4-HMAC-SHA256 Credential={cred}, Signature={cred2}\n"),
+            "Authorization: [REDACTED]\n",
+        ),
+        (
+            format!("Authorization: Bearer {cred}\r\n"),
+            "Authorization: [REDACTED]\r\n",
+        ),
+        (
+            format!("Proxy-Authorization: Basic {cred}\r\n"),
+            "Proxy-Authorization: [REDACTED]\r\n",
+        ),
+        (
+            format!("Proxy-Authorization:Basic {cred}\n"),
+            "Proxy-Authorization:[REDACTED]\n",
+        ),
+        (
+            format!("proxy-authorization=Bearer {cred}\n"),
+            "proxy-authorization=[REDACTED]\n",
+        ),
+    ];
+
+    for (input, expected) in &cases {
+        let scrubbed = engine.scrub_slice_with_policy(input.as_bytes(), &policy);
+        assert_eq!(
+            String::from_utf8(scrubbed.clone()).expect("utf8"),
+            *expected
+        );
+        assert!(!scrubbed.windows(8).any(|w| w == &cred.as_bytes()[..8]));
+        assert_one_byte_parity_and_zero_bleed(&engine, input.as_bytes(), &policy);
+    }
+
+    // JSON Authorization header preserves JSON quotes cleanly.
+    let json_auth = format!(
+        "{{{}}}",
+        synth_json_field("Authorization", &format!("Basic {cred}"))
+    );
+    let scrubbed_json = engine.scrub_slice_with_policy(json_auth.as_bytes(), &policy);
+    assert!(is_valid_json(&scrubbed_json));
+    assert_eq!(
+        String::from_utf8(scrubbed_json).expect("utf8"),
+        r#"{"Authorization": "[REDACTED]"}"#
+    );
+    assert_one_byte_parity_and_zero_bleed(&engine, json_auth.as_bytes(), &policy);
+}
+
+#[test]
+fn short_passwords_placeholders_unquoted_punctuation_non_ascii_and_kv_in_json() {
+    let engine = Engine::strict_ruleset();
+    let policy = RedactionPolicy::static_mask(b"[REDACTED]").expect("mask");
+
+    // 1. Short 1..7 char values and "changeme" are redacted.
+    let short_input = format!(
+        "{} {{{}}} {} {{{}}} {}",
+        synth_kv_pair("password", "=", "a"),
+        synth_json_field("password", "1234"),
+        synth_kv_pair("db_password", "=", "pw7"),
+        synth_json_field("secret", "k9!"),
+        synth_kv_pair("password", "=", "changeme"),
+    );
+    let scrubbed_short = engine.scrub_slice_with_policy(short_input.as_bytes(), &policy);
+    assert_eq!(
+        String::from_utf8(scrubbed_short).expect("utf8"),
+        r#"password=[REDACTED] {"password": "[REDACTED]"} db_password=[REDACTED] {"secret": "[REDACTED]"} password=[REDACTED]"#
+    );
+    assert_one_byte_parity_and_zero_bleed(&engine, short_input.as_bytes(), &policy);
+
+    // 2. Explicit non-secret placeholders pass through unchanged.
+    let placeholders = r#"{"password": "", "secret": "null", "api_key": "placeholder", "passwd": "[REDACTED]", "signing_key": "****"}"#;
+    assert!(engine.scan_slice(placeholders.as_bytes()).is_empty());
+    assert_eq!(
+        engine.scrub_slice_with_policy(placeholders.as_bytes(), &policy),
+        placeholders.as_bytes()
+    );
+
+    // 3. Unquoted values containing EVERY punctuation byte in `(),;<>?[]{}\` plus non-ASCII UTF-8
+    //    and an internal raw `"` inside a plain-text password must leak ZERO bytes.
+    let punct_secret = format!("p(),;<>?[]{{}}\\é{}", synth_opaque_secret(6, 12));
+    let raw_quote_secret = format!("ab\"cd{}", synth_opaque_secret(4, 15));
+    let log_line = format!(
+        "{} {} next=ok\n",
+        synth_kv_pair("password", "=", &punct_secret),
+        synth_kv_pair("secret", "=", &raw_quote_secret),
+    );
+    let scrubbed = engine.scrub_slice_with_policy(log_line.as_bytes(), &policy);
+    assert_eq!(
+        String::from_utf8(scrubbed).expect("utf8"),
+        "password=[REDACTED] secret=[REDACTED] next=ok\n"
+    );
+    assert_one_byte_parity_and_zero_bleed(&engine, log_line.as_bytes(), &policy);
+
+    // 4. KV pair embedded inside a JSON string preserves valid JSON!
+    let val = synth_opaque_secret(16, 99);
+    let kv_in_json = format!(
+        r#"{{"msg":"{}","status":200}}"#,
+        synth_kv_pair("password", "=", &val)
+    );
+    let scrubbed_kv_json = engine.scrub_slice_with_policy(kv_in_json.as_bytes(), &policy);
+    assert!(
+        is_valid_json(&scrubbed_kv_json),
+        "KV inside JSON string broke JSON: {}",
+        String::from_utf8_lossy(&scrubbed_kv_json)
+    );
+    assert_eq!(
+        String::from_utf8(scrubbed_kv_json).expect("utf8"),
+        r#"{"msg":"password=[REDACTED]","status":200}"#
+    );
+    assert_one_byte_parity_and_zero_bleed(&engine, kv_in_json.as_bytes(), &policy);
+
+    // 5. Query boundary `?` and `&` selects URL query rule so `&next=ok` survives!
+    let q_val = synth_opaque_secret(14, 55);
+    let url = format!(
+        "https://example.test/api?{}&state=ok#frag",
+        synth_kv_pair("api_key", "=", &q_val)
+    );
+    let scrubbed_url = engine.scrub_slice_with_policy(url.as_bytes(), &policy);
+    assert_eq!(
+        String::from_utf8(scrubbed_url).expect("utf8"),
+        "https://example.test/api?api_key=[REDACTED]&state=ok#frag"
+    );
+    assert_one_byte_parity_and_zero_bleed(&engine, url.as_bytes(), &policy);
+}
+
+#[test]
+fn bounded_suppression_prevents_log_blanking_and_preserves_subsequent_jsonl_records() {
+    let engine = Engine::strict_ruleset();
+    let policy = RedactionPolicy::static_mask(b"[REDACTED]").expect("mask");
+    let dashes = "-".repeat(5);
+
+    // Build 128 KiB of ordinary log lines.
+    let ordinary_line = "{\"event\":\"ok\",\"seq\":12345,\"msg\":\"ordinary_log_line\"}\n";
+    let mut tail_128k = String::with_capacity(128 * 1024 + 128);
+    while tail_128k.len() < 128 * 1024 {
+        tail_128k.push_str(ordinary_line);
+    }
+
+    // 1. Injected marker inside a quoted access-log field + 128 KiB of lines:
+    //    incomplete armor line -> single-line -> only rest of quoted field redacted!
+    let access_log =
+        format!("192.0.2.1 - \"Mozilla/5.0 private_key={dashes}BEGIN \" 200\n{tail_128k}");
+    let out_access = engine.scrub_slice_with_policy(access_log.as_bytes(), &policy);
+    let expected_access =
+        format!("192.0.2.1 - \"Mozilla/5.0 private_key=[REDACTED]\" 200\n{tail_128k}");
+    assert_eq!(out_access, expected_access.as_bytes());
+    assert_one_byte_parity_and_zero_bleed(&engine, access_log.as_bytes(), &policy);
+
+    // 2. Injected marker inside a JSON string + 128 KiB of JSONL lines:
+    //    only rest of JSON string redacted, record still parses as valid JSON, all later lines survive!
+    let jsonl_attack =
+        format!("{{\"ua\":\"Mozilla private_key={dashes}BEGIN \",\"status\":200}}\n{tail_128k}");
+    let out_jsonl = engine.scrub_slice_with_policy(jsonl_attack.as_bytes(), &policy);
+    let first_line_end = out_jsonl.iter().position(|&b| b == b'\n').expect("nl");
+    assert!(is_valid_json(&out_jsonl[..first_line_end]));
+    let expected_jsonl =
+        format!("{{\"ua\":\"Mozilla private_key=[REDACTED]\",\"status\":200}}\n{tail_128k}");
+    assert_eq!(out_jsonl, expected_jsonl.as_bytes());
+    assert_one_byte_parity_and_zero_bleed(&engine, jsonl_attack.as_bytes(), &policy);
+
+    // 3. Complete BEGIN armor line at end of unquoted line + 128 KiB of ordinary lines (no END trailer):
+    //    suppression is strictly capped at MAX_PEM_SUPPRESSION_BYTES (64 KiB) and later lines survive!
+    let pk = ["PRIVATE", "KEY"].join(" ");
+    let full_armor_attack = format!("msg=hi private_key={dashes}BEGIN {pk}{dashes}\n{tail_128k}");
+    let findings_cap = engine.scan_slice(full_armor_attack.as_bytes());
+    assert_eq!(findings_cap.len(), 1);
+    assert_eq!(
+        (findings_cap[0].byte_range.end - findings_cap[0].byte_range.start) as usize,
+        MAX_PEM_SUPPRESSION_BYTES
+    );
+    let out_cap = engine.scrub_slice_with_policy(full_armor_attack.as_bytes(), &policy);
+    assert!(out_cap.ends_with(ordinary_line.as_bytes()));
+    let (stream_f_cap, stream_out_cap) = run_stream_with_policy(
+        &engine,
+        full_armor_attack.as_bytes(),
+        &[17, 1, 513],
+        &policy,
+    );
+    assert_eq!(stream_f_cap, findings_cap);
+    assert_eq!(stream_out_cap, out_cap);
+
+    // 4. Truncated JSON record (missing closing quote) AND record truncated right after backslash `\`
+    //    followed by `\n` and a valid JSON record -> second record survives intact across 1-byte splits!
+    let secret_trunc = synth_opaque_secret(16, 201);
+    let second_rec = r#"{"user":"alice","ok":true}"#;
+    for trunc_line in [
+        format!("{{\"password\":\"{secret_trunc}\n{second_rec}\n"),
+        format!("{{\"password\":\"{secret_trunc}\\\n{second_rec}\n"),
+    ] {
+        let out_trunc = engine.scrub_slice_with_policy(trunc_line.as_bytes(), &policy);
+        let expected = format!("{{\"password\":\"[REDACTED]\n{second_rec}\n");
+        assert_eq!(String::from_utf8(out_trunc).expect("utf8"), expected);
+        assert_one_byte_parity_and_zero_bleed(&engine, trunc_line.as_bytes(), &policy);
+    }
+}
+
+#[test]
+fn contextual_nearmiss_128k_counter_linearity() {
+    let engine = Engine::strict_ruleset();
+    let unit = b"{\"password\":\"\",\"secret\":\"null\",\"api_key\":\"placeholder\",\"authorization\":\"\"} ";
+    let make = |n: usize| -> Vec<u8> {
+        let reps = n / unit.len();
+        let mut v = Vec::with_capacity(reps * unit.len());
+        for _ in 0..reps {
+            v.extend_from_slice(unit);
+        }
+        v
+    };
+    let b64 = make(64 * 1024);
+    let b128 = make(128 * 1024);
+    let (f64, m64) = engine.scan_slice_with_metrics(&b64);
+    let (f128, m128) = engine.scan_slice_with_metrics(&b128);
+    assert!(f64.is_empty() && f128.is_empty());
+
+    let hit_ratio = m128.prefilter_hits as f64 / m64.prefilter_hits.max(1) as f64;
+    assert!(
+        hit_ratio <= 2.05,
+        "contextual prefilter_hits ratio {hit_ratio:.4} > 2.05"
+    );
+    let trans_ratio = m128.dfa_transitions as f64 / m64.dfa_transitions.max(1) as f64;
+    assert!(
+        trans_ratio <= 2.05,
+        "contextual dfa_transitions ratio {trans_ratio:.4} > 2.05"
+    );
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(48))]
+
+    #[test]
+    fn mixed_contextual_builtin_custom_and_pem_streams_match_slice_across_full_splits(
+        seed in any::<u32>(),
+        splits in prop::collection::vec(prop_oneof![0usize..=1, 1usize..=64, 65usize..=2048, 2049usize..=65_536], 1..20)
+            .prop_map(|mut v| { if v.iter().all(|&s| s == 0) { v[0] = 1; } v }),
+    ) {
+        let mut ctx = ContextConfig::default();
+        ctx.keys.push(b"token".to_vec());
+        let engine = Engine::builder()
+            .with_context_config(ctx)
+            .add_custom_rule(CustomRuleSpec {
+                name: "AcmeTok".to_string(),
+                prefixes: vec![b"acme_tok_".to_vec()],
+                pattern: r"acme_tok_[A-Za-z0-9]{16,32}".to_string(),
+                max_len: 48,
+                boundary: BoundaryMode::Identifier,
+            })
+            .expect("custom")
+            .build()
+            .expect("build");
+
+        let s1 = synth_opaque_secret(12, seed);
+        let s2 = synth_opaque_secret(10, seed.wrapping_add(1));
+        let s3 = synth_opaque_secret(18, seed.wrapping_add(2));
+        let gh = synth_crc32_token(*b"ghp_", seed);
+        let ec_label = ["EC", "PRIVATE", "KEY"].join(" ");
+        let pem = synth_pem_block(&ec_label, 4, 48, "\n");
+        let custom = format!("acme_tok_{}", synth_opaque_secret(20, seed.wrapping_add(3)));
+
+        let corpus = format!(
+            "{{{},{},{}}}\n{} {} {}?{}&ok=1\nAuthorization: Basic {}\n{}\n{}\n",
+            synth_json_field("db_password", &s1),
+            synth_json_field("client_secret", &s2),
+            synth_json_field("token", &gh),
+            synth_kv_pair("password", "=", &s1),
+            synth_kv_pair("secret", "=", &s2),
+            "https://example.test/p",
+            synth_kv_pair("access_token", "=", &s3),
+            s3,
+            synth_kv_pair("private_key", "=", &pem),
+            custom,
+        );
+        let bytes = corpus.as_bytes();
+        let policy = synth_hmac_policy((seed & 0xFF) as u8);
+
+        let expected_findings = engine.scan_slice(bytes);
+        let expected_scrubbed = engine.scrub_slice_with_policy(bytes, &policy);
+        let (f_rand, out_rand) = run_stream_with_policy(&engine, bytes, &splits, &policy);
+        prop_assert_eq!(f_rand, expected_findings);
+        prop_assert_eq!(out_rand, expected_scrubbed);
+
+        assert_one_byte_parity_and_zero_bleed(&engine, bytes, &policy);
+    }
+}

@@ -129,6 +129,7 @@ fn bench_throughput(c: &mut Criterion) {
         .build()
         .expect("custom ruleset");
 
+    let strict_engine = Engine::strict_ruleset();
     let mut group = c.benchmark_group("throughput_1mib_json_http");
     group.throughput(Throughput::Bytes(ONE_MIB as u64));
 
@@ -169,6 +170,16 @@ fn bench_throughput(c: &mut Criterion) {
     group.bench_function("stream_scrubber_64k_chunks_mixed", |b| {
         b.iter(|| {
             let mut scrubber = engine.stream_scrubber(Vec::with_capacity(ONE_MIB), mask);
+            for chunk in mixed_log.chunks(65_536) {
+                scrubber.write_chunk(black_box(chunk)).expect("write");
+            }
+            black_box(scrubber.finish().expect("finish"))
+        });
+    });
+
+    group.bench_function("stream_scrubber_64k_contextual_json", |b| {
+        b.iter(|| {
+            let mut scrubber = strict_engine.stream_scrubber(Vec::with_capacity(ONE_MIB), mask);
             for chunk in mixed_log.chunks(65_536) {
                 scrubber.write_chunk(black_box(chunk)).expect("write");
             }

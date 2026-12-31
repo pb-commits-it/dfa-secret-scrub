@@ -1,0 +1,1339 @@
+//! Fail-closed contextual secret detection and `O(1)`-memory streaming
+//! suppression across JSON, KV/logfmt, HTTP `Authorization`/`Proxy-Authorization`
+//! headers, URL queries, and multi-line / single-line PEM blocks.
+
+use aho_corasick::{
+    AhoCorasick, AhoCorasickBuilder, AhoCorasickKind, Input as AcInput, MatchKind as AcMatchKind,
+};
+
+use crate::crypto::HmacSha256State;
+use crate::custom::{trigger_violates_digit_invariant, CompileError};
+use crate::rules::CompiledRuleset;
+use crate::{RuleKind, MAX_FINDING_BYTES};
+
+/// Hard upper bound (`64 KiB`) on bytes suppressed by a single `PemBlock` when
+/// no matching `-----END <label>-----` trailer is encountered.
+pub const MAX_PEM_SUPPRESSION_BYTES: usize = 65_536;
+
+/// Maximum number of contextual keys allowed in [`ContextConfig`].
+pub const MAX_CONTEXT_KEYS: usize = 64;
+/// Minimum contextual key length in bytes.
+pub const MIN_CONTEXT_KEY_LEN: usize = 3;
+/// Maximum contextual key length in bytes.
+pub const MAX_CONTEXT_KEY_LEN: usize = 48;
+/// Minimum valid `min_value_len` setting.
+pub const MIN_CONTEXT_VALUE_LEN: usize = 1;
+/// Maximum valid `min_value_len` setting.
+pub const MAX_CONTEXT_VALUE_LEN: usize = 64;
+
+const MAX_SEPARATOR_WS: usize = 8;
+const MAX_PEM_LABEL_LEN: usize = 48;
+const MAX_PEM_ARMOR_WS: usize = 32;
+const PEM_BEGIN_PREFIX: &[u8] = b"-----BEGIN ";
+const PEM_DASHES: &[u8] = b"-----";
+
+const DEFAULT_SENSITIVE_KEYS: &[&[u8]] = &[
+    b"password",
+    b"passwd",
+    b"secret",
+    b"api_key",
+    b"apikey",
+    b"access_token",
+    b"auth_token",
+    b"refresh_token",
+    b"client_secret",
+    b"private_key",
+    b"authorization",
+    b"proxy-authorization",
+    b"x-api-key",
+    b"session_token",
+    b"db_password",
+    b"signing_key",
+];
+
+/// Configuration for structured contextual secret redaction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContextConfig {
+    /// Sensitive field/header/query key names (`1..=64` ASCII keys, `3..=48` B each).
+    pub keys: Vec<Vec<u8>>,
+    /// Minimum non-placeholder value length to redact (`1..=64`, default `1`).
+    pub min_value_len: usize,
+    /// Enable JSON `"key": "value"` contextual redaction (default `true`).
+    pub redact_json: bool,
+    /// Enable KV / logfmt `key=value` and `key: value` contextual redaction (default `true`).
+    pub redact_kv: bool,
+    /// Enable HTTP header (`Authorization`, `Proxy-Authorization`, `X-Api-Key`, ...) redaction (default `true`).
+    pub redact_headers: bool,
+    /// Enable URL query `?key=value` / `&key=value` redaction (default `true`).
+    pub redact_query: bool,
+}
+
+impl ContextConfig {
+    /// Returns the 16 verified disjoint default sensitive contextual key names.
+    pub fn default_sensitive_keys() -> Vec<Vec<u8>> {
+        DEFAULT_SENSITIVE_KEYS
+            .iter()
+            .map(|k| (*k).to_vec())
+            .collect()
+    }
+
+    /// Returns a JSON-only contextual configuration (`redact_json = true`, all
+    /// other syntaxes disabled), matching newline-delimited JSONL workflows.
+    pub fn json_only() -> Self {
+        Self {
+            keys: Self::default_sensitive_keys(),
+            min_value_len: 1,
+            redact_json: true,
+            redact_kv: false,
+            redact_headers: false,
+            redact_query: false,
+        }
+    }
+}
+
+impl Default for ContextConfig {
+    fn default() -> Self {
+        Self {
+            keys: Self::default_sensitive_keys(),
+            min_value_len: 1,
+            redact_json: true,
+            redact_kv: true,
+            redact_headers: true,
+            redact_query: true,
+        }
+    }
+}
+
+pub(crate) struct ContextKeyMeta {
+    pub(crate) name: String,
+    pub(crate) len: usize,
+    pub(crate) is_auth_header: bool,
+}
+
+pub(crate) struct CompiledContext {
+    pub(crate) ac: AhoCorasick,
+    pub(crate) keys: Vec<ContextKeyMeta>,
+    pub(crate) max_key_len: usize,
+    pub(crate) min_value_len: usize,
+    pub(crate) redact_json: bool,
+    pub(crate) redact_kv: bool,
+    pub(crate) redact_headers: bool,
+    pub(crate) redact_query: bool,
+}
+
+impl CompiledContext {
+    pub(crate) fn validate_and_compile(config: ContextConfig) -> Result<Self, CompileError> {
+        if config.keys.is_empty() || config.keys.len() > MAX_CONTEXT_KEYS {
+            return Err(CompileError::InvalidContextConfig(format!(
+                "contextual key count {} outside allowed 1..={MAX_CONTEXT_KEYS}",
+                config.keys.len()
+            )));
+        }
+        if !(MIN_CONTEXT_VALUE_LEN..=MAX_CONTEXT_VALUE_LEN).contains(&config.min_value_len) {
+            return Err(CompileError::InvalidContextConfig(format!(
+                "min_value_len {} outside allowed {MIN_CONTEXT_VALUE_LEN}..={MAX_CONTEXT_VALUE_LEN}",
+                config.min_value_len
+            )));
+        }
+
+        let mut keys = Vec::with_capacity(config.keys.len());
+        let mut max_key_len = 0usize;
+        for raw in &config.keys {
+            if raw.len() < MIN_CONTEXT_KEY_LEN || raw.len() > MAX_CONTEXT_KEY_LEN {
+                return Err(CompileError::InvalidPrefixLength {
+                    rule: "ContextualField".to_string(),
+                    len: raw.len(),
+                    min: MIN_CONTEXT_KEY_LEN,
+                    max: MAX_CONTEXT_KEY_LEN,
+                });
+            }
+            if !raw.iter().all(|&b| {
+                (0x21..=0x7E).contains(&b)
+                    && !matches!(b, b'"' | b'\'' | b'\\' | b':' | b'=' | b'?' | b'&')
+            }) {
+                return Err(CompileError::InvalidContextConfig(format!(
+                    "invalid byte in contextual key {:?}",
+                    String::from_utf8_lossy(raw)
+                )));
+            }
+            if trigger_violates_digit_invariant(raw) {
+                return Err(CompileError::DigitPrefixCollision {
+                    rule: "ContextualField".to_string(),
+                    prefix: String::from_utf8_lossy(raw).into_owned(),
+                });
+            }
+            let name = String::from_utf8(raw.clone()).map_err(|_| {
+                CompileError::InvalidContextConfig("contextual key must be ASCII".to_string())
+            })?;
+            let is_auth_header = name.eq_ignore_ascii_case("authorization")
+                || name.eq_ignore_ascii_case("proxy-authorization");
+            max_key_len = max_key_len.max(raw.len());
+            keys.push(ContextKeyMeta {
+                name,
+                len: raw.len(),
+                is_auth_header,
+            });
+        }
+
+        let ac = AhoCorasickBuilder::new()
+            .kind(Some(AhoCorasickKind::DFA))
+            .match_kind(AcMatchKind::LeftmostFirst)
+            .ascii_case_insensitive(true)
+            .prefilter(true)
+            .build(&config.keys)
+            .map_err(|err| CompileError::InvalidContextConfig(err.to_string()))?;
+
+        Ok(Self {
+            ac,
+            keys,
+            max_key_len,
+            min_value_len: config.min_value_len,
+            redact_json: config.redact_json,
+            redact_kv: config.redact_kv,
+            redact_headers: config.redact_headers,
+            redact_query: config.redact_query,
+        })
+    }
+
+    #[inline]
+    pub(crate) fn find_next(&self, window: &[u8], start: usize) -> Option<(usize, usize)> {
+        self.ac
+            .find(AcInput::new(window).span(start..window.len()))
+            .map(|m| (m.start(), m.pattern().as_usize()))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ValueSyntax {
+    JsonString,
+    QuotedKv(u8),
+    UnquotedKv,
+    QueryValue,
+    AuthHeaderLine,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum SuppressionKind {
+    JsonString,
+    QuotedKv(u8),
+    UnquotedKv,
+    QueryValue,
+    AuthHeaderLine,
+    PemBlock {
+        multiline: bool,
+        quote: Option<u8>,
+        quote_needs_follower: bool,
+        respect_escapes: bool,
+    },
+}
+
+/// Fixed `O(1)`-memory state machine suppressing an oversized contextual value
+/// or PEM block directly from incoming byte slices without growing holdback memory.
+pub(crate) struct ActiveContextSuppression {
+    pub(crate) kind: SuppressionKind,
+    pub(crate) key_id: usize,
+    pub(crate) start_offset: u64,
+    pub(crate) bytes_suppressed: u64,
+    pub(crate) max_bytes: Option<u64>,
+    pub(crate) escaped: bool,
+    pub(crate) pending_quote: bool,
+    pub(crate) last2: [Option<u8>; 2],
+    end_target: [u8; 64],
+    end_lps: [u8; 64],
+    end_target_len: u8,
+    end_match_pos: u8,
+    pub(crate) hmac: Option<HmacSha256State>,
+}
+
+pub(crate) enum SuppressionStep {
+    /// All bytes of the input slice were consumed; remain in suppression mode.
+    Continue,
+    /// Suppression terminated after consuming `consumed` bytes of the input slice.
+    /// If `pending_quote_byte` is `true`, a quote byte held from a previous chunk
+    /// belongs to plain output immediately after the redacted span and before
+    /// `input[consumed..]`.
+    Done {
+        consumed: usize,
+        pending_quote_byte: bool,
+    },
+}
+
+impl ActiveContextSuppression {
+    fn build_kmp(label: Option<&[u8]>) -> ([u8; 64], [u8; 64], u8) {
+        let mut target = [0u8; 64];
+        let mut lps = [0u8; 64];
+        let Some(lbl) = label else {
+            return (target, lps, 0);
+        };
+        let total = 9 + lbl.len() + 5;
+        if lbl.is_empty() || total > 64 {
+            return (target, lps, 0);
+        }
+        target[0..9].copy_from_slice(b"-----END ");
+        target[9..9 + lbl.len()].copy_from_slice(lbl);
+        target[9 + lbl.len()..total].copy_from_slice(b"-----");
+
+        let mut len = 0usize;
+        let mut i = 1usize;
+        while i < total {
+            if target[i] == target[len] {
+                len += 1;
+                lps[i] = len as u8;
+                i += 1;
+            } else if len > 0 {
+                len = usize::from(lps[len - 1]);
+            } else {
+                lps[i] = 0;
+                i += 1;
+            }
+        }
+        (target, lps, total as u8)
+    }
+
+    pub(crate) fn new_single_line(
+        syntax: ValueSyntax,
+        key_id: usize,
+        start_offset: u64,
+        initial_bytes: &[u8],
+        prev2_at_val_start: [Option<u8>; 2],
+        escaped: bool,
+    ) -> Self {
+        let kind = match syntax {
+            ValueSyntax::JsonString => SuppressionKind::JsonString,
+            ValueSyntax::QuotedKv(q) => SuppressionKind::QuotedKv(q),
+            ValueSyntax::UnquotedKv => SuppressionKind::UnquotedKv,
+            ValueSyntax::QueryValue => SuppressionKind::QueryValue,
+            ValueSyntax::AuthHeaderLine => SuppressionKind::AuthHeaderLine,
+        };
+        let last2 = advance_prev2_slice(prev2_at_val_start, initial_bytes);
+        Self {
+            kind,
+            key_id,
+            start_offset,
+            bytes_suppressed: initial_bytes.len() as u64,
+            max_bytes: None,
+            escaped,
+            pending_quote: false,
+            last2,
+            end_target: [0u8; 64],
+            end_lps: [0u8; 64],
+            end_target_len: 0,
+            end_match_pos: 0,
+            hmac: None,
+        }
+    }
+
+    pub(crate) fn new_pem(
+        syntax: ValueSyntax,
+        multiline: bool,
+        label: Option<&[u8]>,
+        key_id: usize,
+        start_offset: u64,
+        initial_bytes: &[u8],
+        prev2_at_val_start: [Option<u8>; 2],
+    ) -> Self {
+        let (quote, quote_needs_follower, respect_escapes) = match syntax {
+            ValueSyntax::JsonString => (Some(b'"'), false, true),
+            ValueSyntax::QuotedKv(q) => (Some(q), false, true),
+            ValueSyntax::UnquotedKv | ValueSyntax::QueryValue | ValueSyntax::AuthHeaderLine => {
+                if multiline {
+                    (None, false, false)
+                } else {
+                    (Some(b'"'), true, true)
+                }
+            }
+        };
+        let (end_target, end_lps, end_target_len) = Self::build_kmp(label);
+        let last2 = advance_prev2_slice(prev2_at_val_start, initial_bytes);
+        Self {
+            kind: SuppressionKind::PemBlock {
+                multiline,
+                quote,
+                quote_needs_follower,
+                respect_escapes,
+            },
+            key_id,
+            start_offset,
+            bytes_suppressed: initial_bytes.len() as u64,
+            max_bytes: Some(MAX_PEM_SUPPRESSION_BYTES as u64),
+            escaped: false,
+            pending_quote: false,
+            last2,
+            end_target,
+            end_lps,
+            end_target_len,
+            end_match_pos: 0,
+            hmac: None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn attach_hmac(&mut self, mut state: HmacSha256State, initial_bytes: &[u8]) {
+        state.update(initial_bytes);
+        self.hmac = Some(state);
+    }
+
+    #[inline]
+    fn accept_byte(&mut self, b: u8) {
+        self.bytes_suppressed += 1;
+        self.last2 = [self.last2[1], Some(b)];
+        if let Some(h) = self.hmac.as_mut() {
+            h.update(&[b]);
+        }
+    }
+
+    #[inline]
+    fn advance_end_matcher(&mut self, b: u8) -> bool {
+        let tlen = usize::from(self.end_target_len);
+        if tlen == 0 {
+            return false;
+        }
+        let mut pos = usize::from(self.end_match_pos);
+        while pos > 0 && self.end_target[pos] != b {
+            pos = usize::from(self.end_lps[pos - 1]);
+        }
+        if self.end_target[pos] == b {
+            pos += 1;
+            if pos == tlen {
+                self.end_match_pos = 0;
+                return true;
+            }
+        }
+        self.end_match_pos = pos as u8;
+        false
+    }
+
+    #[inline]
+    fn hit_cap(&self) -> bool {
+        self.max_bytes
+            .is_some_and(|cap| self.bytes_suppressed >= cap)
+    }
+
+    /// Consumes bytes from `input` in `O(1)` time per byte until a bounded
+    /// termination condition is reached or `input` is exhausted.
+    pub(crate) fn consume(&mut self, input: &[u8]) -> SuppressionStep {
+        if self.hit_cap() {
+            return SuppressionStep::Done {
+                consumed: 0,
+                pending_quote_byte: false,
+            };
+        }
+
+        let mut i = 0usize;
+        while i < input.len() {
+            let b = input[i];
+
+            // Resolve a deferred quote from the previous byte/chunk using the follower check.
+            if self.pending_quote {
+                self.pending_quote = false;
+                if is_quote_close_follower(b) {
+                    return SuppressionStep::Done {
+                        consumed: i,
+                        pending_quote_byte: true,
+                    };
+                }
+                // Quote was part of the secret value itself; retroactively accept it.
+                self.accept_byte(b'"');
+                if self.advance_end_matcher(b'"') || self.hit_cap() {
+                    return SuppressionStep::Done {
+                        consumed: i,
+                        pending_quote_byte: false,
+                    };
+                }
+            }
+
+            match self.kind {
+                SuppressionKind::AuthHeaderLine => {
+                    if b == b'\r' || b == b'\n' {
+                        return SuppressionStep::Done {
+                            consumed: i,
+                            pending_quote_byte: false,
+                        };
+                    }
+                    self.accept_byte(b);
+                    i += 1;
+                }
+                SuppressionKind::JsonString => {
+                    // Raw CR/LF always ends a single-line value, even right after a backslash.
+                    if b == b'\r' || b == b'\n' {
+                        return SuppressionStep::Done {
+                            consumed: i,
+                            pending_quote_byte: false,
+                        };
+                    }
+                    if self.escaped {
+                        self.escaped = false;
+                        self.accept_byte(b);
+                        i += 1;
+                    } else if b == b'\\' {
+                        self.escaped = true;
+                        self.accept_byte(b);
+                        i += 1;
+                    } else if b == b'"' {
+                        return SuppressionStep::Done {
+                            consumed: i,
+                            pending_quote_byte: false,
+                        };
+                    } else {
+                        self.accept_byte(b);
+                        i += 1;
+                    }
+                }
+                SuppressionKind::QuotedKv(q) => {
+                    if b == b'\r' || b == b'\n' {
+                        return SuppressionStep::Done {
+                            consumed: i,
+                            pending_quote_byte: false,
+                        };
+                    }
+                    if self.escaped {
+                        self.escaped = false;
+                        self.accept_byte(b);
+                        i += 1;
+                    } else if b == b'\\' {
+                        self.escaped = true;
+                        self.accept_byte(b);
+                        i += 1;
+                    } else if b == q {
+                        return SuppressionStep::Done {
+                            consumed: i,
+                            pending_quote_byte: false,
+                        };
+                    } else {
+                        self.accept_byte(b);
+                        i += 1;
+                    }
+                }
+                SuppressionKind::UnquotedKv | SuppressionKind::QueryValue => {
+                    if b == b'\r' || b == b'\n' || matches!(b, b' ' | b'\t' | 0x0B | 0x0C) {
+                        return SuppressionStep::Done {
+                            consumed: i,
+                            pending_quote_byte: false,
+                        };
+                    }
+                    if matches!(self.kind, SuppressionKind::QueryValue) && matches!(b, b'&' | b'#')
+                    {
+                        return SuppressionStep::Done {
+                            consumed: i,
+                            pending_quote_byte: false,
+                        };
+                    }
+                    if self.escaped {
+                        self.escaped = false;
+                        self.accept_byte(b);
+                        i += 1;
+                    } else if b == b'\\' {
+                        self.escaped = true;
+                        self.accept_byte(b);
+                        i += 1;
+                    } else if b == b'"' {
+                        if let Some(&next) = input.get(i + 1) {
+                            if is_quote_close_follower(next) {
+                                return SuppressionStep::Done {
+                                    consumed: i,
+                                    pending_quote_byte: false,
+                                };
+                            }
+                            self.accept_byte(b);
+                            i += 1;
+                        } else {
+                            // Need the next chunk (or EOF) to decide if `"` closes an enclosing JSON string.
+                            self.pending_quote = true;
+                            return SuppressionStep::Continue;
+                        }
+                    } else {
+                        self.accept_byte(b);
+                        i += 1;
+                    }
+                }
+                SuppressionKind::PemBlock {
+                    multiline,
+                    quote,
+                    quote_needs_follower,
+                    respect_escapes,
+                } => {
+                    // Single-line PEM blocks always terminate on raw CR/LF even right after `\`.
+                    if !multiline && (b == b'\r' || b == b'\n') {
+                        return SuppressionStep::Done {
+                            consumed: i,
+                            pending_quote_byte: false,
+                        };
+                    }
+                    if respect_escapes && self.escaped {
+                        self.escaped = false;
+                        self.accept_byte(b);
+                        i += 1;
+                        if self.advance_end_matcher(b) || self.hit_cap() {
+                            return SuppressionStep::Done {
+                                consumed: i,
+                                pending_quote_byte: false,
+                            };
+                        }
+                        continue;
+                    }
+                    if respect_escapes && b == b'\\' {
+                        self.escaped = true;
+                        self.accept_byte(b);
+                        i += 1;
+                        if self.advance_end_matcher(b) || self.hit_cap() {
+                            return SuppressionStep::Done {
+                                consumed: i,
+                                pending_quote_byte: false,
+                            };
+                        }
+                        continue;
+                    }
+                    if let Some(q) = quote {
+                        let is_closing_quote = b == q || (!multiline && b == b'"');
+                        if is_closing_quote {
+                            if quote_needs_follower && b == b'"' {
+                                if let Some(&next) = input.get(i + 1) {
+                                    if is_quote_close_follower(next) {
+                                        return SuppressionStep::Done {
+                                            consumed: i,
+                                            pending_quote_byte: false,
+                                        };
+                                    }
+                                    self.accept_byte(b);
+                                    i += 1;
+                                    if self.advance_end_matcher(b) || self.hit_cap() {
+                                        return SuppressionStep::Done {
+                                            consumed: i,
+                                            pending_quote_byte: false,
+                                        };
+                                    }
+                                    continue;
+                                } else {
+                                    self.pending_quote = true;
+                                    return SuppressionStep::Continue;
+                                }
+                            } else {
+                                return SuppressionStep::Done {
+                                    consumed: i,
+                                    pending_quote_byte: false,
+                                };
+                            }
+                        }
+                    }
+
+                    self.accept_byte(b);
+                    i += 1;
+                    if self.advance_end_matcher(b) || self.hit_cap() {
+                        return SuppressionStep::Done {
+                            consumed: i,
+                            pending_quote_byte: false,
+                        };
+                    }
+                }
+            }
+        }
+
+        SuppressionStep::Continue
+    }
+
+    pub(crate) fn finalize_digest(&mut self) -> Option<[u8; 32]> {
+        self.hmac.take().map(HmacSha256State::finalize)
+    }
+
+    pub(crate) fn take_pending_quote_at_eof(&mut self) -> bool {
+        let had = self.pending_quote;
+        self.pending_quote = false;
+        had
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PendingContext {
+    pub(crate) key_id: usize,
+    state: ContextScanState,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ContextScanState {
+    ParsingHeader,
+    ScanningValue {
+        syntax: ValueSyntax,
+        /// Offset of `val_start` relative to `cand`.
+        val_start_rel: usize,
+        /// Current scan cursor relative to `cand`.
+        cursor_rel: usize,
+        escaped: bool,
+    },
+}
+
+pub(crate) enum ContextEval {
+    Match {
+        redact_start: usize,
+        end: usize,
+        rule: RuleKind,
+        checksum_verified: bool,
+        key_id: usize,
+    },
+    BeginSuppression {
+        redact_start: usize,
+        consumed_to: usize,
+        suppression: Box<ActiveContextSuppression>,
+    },
+    NoMatch,
+    NeedMoreBytes(PendingContext),
+}
+
+#[inline]
+fn advance_prev2_slice(prev2: [Option<u8>; 2], bytes: &[u8]) -> [Option<u8>; 2] {
+    match bytes.len() {
+        0 => prev2,
+        1 => [prev2[1], Some(bytes[0])],
+        n => [Some(bytes[n - 2]), Some(bytes[n - 1])],
+    }
+}
+
+#[inline]
+pub(crate) fn is_quote_close_follower(b: u8) -> bool {
+    matches!(
+        b,
+        b',' | b'}' | b']' | b':' | b' ' | b'\t' | 0x0B | 0x0C | b'\r' | b'\n'
+    )
+}
+
+#[inline]
+fn is_json_ws(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\r' | b'\n')
+}
+
+#[inline]
+fn is_horiz_ws(b: u8) -> bool {
+    matches!(b, b' ' | b'\t')
+}
+
+#[inline]
+fn is_pem_label_byte(b: u8) -> bool {
+    b.is_ascii_uppercase() || b.is_ascii_digit() || b == b' ' || b == b'-'
+}
+
+/// Explicit non-secret placeholder filter ONLY (`<= 32` bytes).
+/// Intentionally does NOT filter short passwords, repeated digits like `"0000"`,
+/// or real default passwords such as `"changeme"`.
+pub(crate) fn is_non_secret_placeholder(val: &[u8]) -> bool {
+    if val.is_empty() || val.len() > 32 {
+        return false;
+    }
+    // Pre-masked ASCII '*' runs of length >= 3.
+    if val.len() >= 3 && val.iter().all(|&b| b == b'*') {
+        return true;
+    }
+    // Pre-masked UTF-8 bullet '•' (E2 80 A2) runs of >= 3 chars (9..=30 bytes).
+    if val.len() >= 9 && val.len() % 3 == 0 && val.chunks_exact(3).all(|c| c == [0xE2, 0x80, 0xA2])
+    {
+        return true;
+    }
+    const LITERALS: &[&[u8]] = &[
+        b"null",
+        b"true",
+        b"false",
+        b"none",
+        b"empty",
+        b"undefined",
+        b"[redacted]",
+        b"<redacted>",
+        b"redacted",
+        b"placeholder",
+    ];
+    LITERALS.iter().any(|lit| val.eq_ignore_ascii_case(lit))
+}
+
+enum HeaderParse {
+    Ready {
+        syntax: ValueSyntax,
+        val_start: usize,
+    },
+    NeedMore,
+    NoMatch,
+}
+
+fn parse_context_header(
+    ctx: &CompiledContext,
+    key_id: usize,
+    cand: usize,
+    window: &[u8],
+    prev2: [Option<u8>; 2],
+    is_eof: bool,
+) -> HeaderParse {
+    let prev1 = if cand >= 1 {
+        Some(window[cand - 1])
+    } else {
+        prev2[1]
+    };
+    let prev0 = if cand >= 2 {
+        Some(window[cand - 2])
+    } else if cand == 1 {
+        prev2[1]
+    } else {
+        prev2[0]
+    };
+    let key = &ctx.keys[key_id];
+    let key_end = cand + key.len;
+
+    // 1. JSON `"key" : "value"` (bounded 2-byte look-behind prevents escaped `\"key\"`).
+    if ctx.redact_json
+        && prev1 == Some(b'"')
+        && matches!(
+            prev0,
+            None | Some(b'{') | Some(b',') | Some(b' ') | Some(b'\t') | Some(b'\r') | Some(b'\n')
+        )
+    {
+        let mut p = key_end;
+        match window.get(p) {
+            None => {
+                return if is_eof {
+                    HeaderParse::NoMatch
+                } else {
+                    HeaderParse::NeedMore
+                }
+            }
+            Some(b'"') => p += 1,
+            Some(_) => return HeaderParse::NoMatch,
+        }
+        let mut ws1 = 0usize;
+        while ws1 < MAX_SEPARATOR_WS {
+            match window.get(p) {
+                None => {
+                    return if is_eof {
+                        HeaderParse::NoMatch
+                    } else {
+                        HeaderParse::NeedMore
+                    }
+                }
+                Some(&b) if is_json_ws(b) => {
+                    p += 1;
+                    ws1 += 1;
+                }
+                Some(_) => break,
+            }
+        }
+        match window.get(p) {
+            None => {
+                return if is_eof {
+                    HeaderParse::NoMatch
+                } else {
+                    HeaderParse::NeedMore
+                }
+            }
+            Some(b':') => p += 1,
+            Some(_) => return HeaderParse::NoMatch,
+        }
+        let mut ws2 = 0usize;
+        while ws2 < MAX_SEPARATOR_WS {
+            match window.get(p) {
+                None => {
+                    return if is_eof {
+                        HeaderParse::NoMatch
+                    } else {
+                        HeaderParse::NeedMore
+                    }
+                }
+                Some(&b) if is_json_ws(b) => {
+                    p += 1;
+                    ws2 += 1;
+                }
+                Some(_) => break,
+            }
+        }
+        match window.get(p) {
+            None => {
+                return if is_eof {
+                    HeaderParse::NoMatch
+                } else {
+                    HeaderParse::NeedMore
+                }
+            }
+            Some(b'"') => {
+                return HeaderParse::Ready {
+                    syntax: ValueSyntax::JsonString,
+                    val_start: p + 1,
+                };
+            }
+            Some(_) => return HeaderParse::NoMatch,
+        }
+    }
+
+    // 2. URL Query (`?` or `&` boundary selects query rule before KV).
+    if ctx.redact_query && matches!(prev1, Some(b'?') | Some(b'&')) {
+        match window.get(key_end) {
+            None => {
+                return if is_eof {
+                    HeaderParse::NoMatch
+                } else {
+                    HeaderParse::NeedMore
+                }
+            }
+            Some(b'=') => {
+                return HeaderParse::Ready {
+                    syntax: ValueSyntax::QueryValue,
+                    val_start: key_end + 1,
+                };
+            }
+            Some(b':') if ctx.redact_headers || ctx.redact_kv => {
+                // Fall through to header/KV path for `:` separator.
+            }
+            Some(_) => return HeaderParse::NoMatch,
+        }
+    }
+
+    // 3. HTTP Header / KV (`=` or `:` + optional horizontal whitespace).
+    if prev1.is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+        return HeaderParse::NoMatch;
+    }
+    let sep = match window.get(key_end) {
+        None => {
+            return if is_eof {
+                HeaderParse::NoMatch
+            } else {
+                HeaderParse::NeedMore
+            }
+        }
+        Some(&b) if b == b'=' || b == b':' => b,
+        Some(_) => return HeaderParse::NoMatch,
+    };
+
+    let enabled = if key.is_auth_header {
+        ctx.redact_headers || ctx.redact_kv
+    } else if sep == b'=' {
+        ctx.redact_kv
+    } else {
+        ctx.redact_headers || ctx.redact_kv
+    };
+    if !enabled {
+        return HeaderParse::NoMatch;
+    }
+
+    let mut p = key_end + 1;
+    let mut ws = 0usize;
+    while ws < MAX_SEPARATOR_WS {
+        match window.get(p) {
+            None => {
+                return if is_eof {
+                    HeaderParse::NoMatch
+                } else {
+                    HeaderParse::NeedMore
+                }
+            }
+            Some(&b) if is_horiz_ws(b) => {
+                p += 1;
+                ws += 1;
+            }
+            Some(_) => break,
+        }
+    }
+
+    let first = match window.get(p) {
+        None => {
+            return if is_eof {
+                HeaderParse::NoMatch
+            } else {
+                HeaderParse::NeedMore
+            }
+        }
+        Some(&b) => b,
+    };
+
+    if key.is_auth_header {
+        return HeaderParse::Ready {
+            syntax: ValueSyntax::AuthHeaderLine,
+            val_start: p,
+        };
+    }
+
+    if first == b'"' || first == b'\'' {
+        HeaderParse::Ready {
+            syntax: ValueSyntax::QuotedKv(first),
+            val_start: p + 1,
+        }
+    } else {
+        HeaderParse::Ready {
+            syntax: ValueSyntax::UnquotedKv,
+            val_start: p,
+        }
+    }
+}
+
+enum PemProbe<'a> {
+    NotPem,
+    NeedMore,
+    Begin {
+        multiline: bool,
+        label: Option<&'a [u8]>,
+        consumed_to: usize,
+    },
+}
+
+fn probe_pem_begin(window: &[u8], val_start: usize, is_eof: bool) -> PemProbe<'_> {
+    let rem = &window[val_start..];
+    if rem.len() < PEM_BEGIN_PREFIX.len() {
+        if PEM_BEGIN_PREFIX.starts_with(rem) && !is_eof {
+            return PemProbe::NeedMore;
+        }
+        return PemProbe::NotPem;
+    }
+    if !rem.starts_with(PEM_BEGIN_PREFIX) {
+        return PemProbe::NotPem;
+    }
+
+    let label_start = val_start + PEM_BEGIN_PREFIX.len();
+    let max_label_end = label_start + MAX_PEM_LABEL_LEN;
+    let mut j = label_start;
+
+    loop {
+        if window.len() >= j + PEM_DASHES.len() && &window[j..j + PEM_DASHES.len()] == PEM_DASHES {
+            if j == label_start {
+                // Empty label `-----BEGIN -----` is not a valid multi-line armor line.
+                return PemProbe::Begin {
+                    multiline: false,
+                    label: None,
+                    consumed_to: label_start,
+                };
+            }
+            let label = &window[label_start..j];
+            let after_dashes = j + PEM_DASHES.len();
+            let mut p = after_dashes;
+            let mut ws = 0usize;
+            while ws < MAX_PEM_ARMOR_WS {
+                match window.get(p) {
+                    None => {
+                        if !is_eof {
+                            return PemProbe::NeedMore;
+                        }
+                        return PemProbe::Begin {
+                            multiline: false,
+                            label: Some(label),
+                            consumed_to: after_dashes,
+                        };
+                    }
+                    Some(&b) if is_horiz_ws(b) => {
+                        p += 1;
+                        ws += 1;
+                    }
+                    Some(_) => break,
+                }
+            }
+            match window.get(p) {
+                None => {
+                    if !is_eof {
+                        return PemProbe::NeedMore;
+                    }
+                    return PemProbe::Begin {
+                        multiline: false,
+                        label: Some(label),
+                        consumed_to: after_dashes,
+                    };
+                }
+                Some(&b) if b == b'\r' || b == b'\n' => {
+                    return PemProbe::Begin {
+                        multiline: true,
+                        label: Some(label),
+                        consumed_to: p + 1,
+                    };
+                }
+                Some(_) => {
+                    return PemProbe::Begin {
+                        multiline: false,
+                        label: Some(label),
+                        consumed_to: after_dashes,
+                    };
+                }
+            }
+        }
+
+        if window.len() < j + PEM_DASHES.len() && PEM_DASHES.starts_with(&window[j..]) && !is_eof {
+            return PemProbe::NeedMore;
+        }
+
+        if j >= max_label_end {
+            return PemProbe::Begin {
+                multiline: false,
+                label: None,
+                consumed_to: label_start,
+            };
+        }
+
+        match window.get(j) {
+            None => {
+                if !is_eof {
+                    return PemProbe::NeedMore;
+                }
+                return PemProbe::Begin {
+                    multiline: false,
+                    label: None,
+                    consumed_to: label_start,
+                };
+            }
+            Some(&b) if is_pem_label_byte(b) => {
+                j += 1;
+            }
+            Some(_) => {
+                return PemProbe::Begin {
+                    multiline: false,
+                    label: None,
+                    consumed_to: label_start,
+                };
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn eval_context_candidate(
+    rules: &CompiledRuleset,
+    ctx: &CompiledContext,
+    key_id: usize,
+    cand: usize,
+    window: &[u8],
+    prev2: [Option<u8>; 2],
+    base_offset: u64,
+    is_eof: bool,
+    dfa_transitions: &mut u64,
+) -> ContextEval {
+    let pending = PendingContext {
+        key_id,
+        state: ContextScanState::ParsingHeader,
+    };
+    resume_context_candidate(
+        rules,
+        ctx,
+        pending,
+        cand,
+        window,
+        prev2,
+        base_offset,
+        is_eof,
+        dfa_transitions,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resume_context_candidate(
+    rules: &CompiledRuleset,
+    ctx: &CompiledContext,
+    pending: PendingContext,
+    cand: usize,
+    window: &[u8],
+    prev2: [Option<u8>; 2],
+    base_offset: u64,
+    is_eof: bool,
+    dfa_transitions: &mut u64,
+) -> ContextEval {
+    let key_id = pending.key_id;
+    let (syntax, val_start, mut cursor, mut escaped) = match pending.state {
+        ContextScanState::ParsingHeader => {
+            let (syntax, val_start) =
+                match parse_context_header(ctx, key_id, cand, window, prev2, is_eof) {
+                    HeaderParse::Ready { syntax, val_start } => (syntax, val_start),
+                    HeaderParse::NeedMore => {
+                        return ContextEval::NeedMoreBytes(PendingContext {
+                            key_id,
+                            state: ContextScanState::ParsingHeader,
+                        });
+                    }
+                    HeaderParse::NoMatch => return ContextEval::NoMatch,
+                };
+
+            // Check for `-----BEGIN ` PEM armor in EVERY syntax before normal single-line scanning.
+            match probe_pem_begin(window, val_start, is_eof) {
+                PemProbe::NeedMore => {
+                    return ContextEval::NeedMoreBytes(PendingContext {
+                        key_id,
+                        state: ContextScanState::ParsingHeader,
+                    });
+                }
+                PemProbe::Begin {
+                    multiline,
+                    label,
+                    consumed_to,
+                } => {
+                    let prev2_at_val = advance_prev2_slice(prev2, &window[..val_start]);
+                    let sup = ActiveContextSuppression::new_pem(
+                        syntax,
+                        multiline,
+                        label,
+                        key_id,
+                        base_offset + val_start as u64,
+                        &window[val_start..consumed_to],
+                        prev2_at_val,
+                    );
+                    return ContextEval::BeginSuppression {
+                        redact_start: val_start,
+                        consumed_to,
+                        suppression: Box::new(sup),
+                    };
+                }
+                PemProbe::NotPem => {}
+            }
+
+            (syntax, val_start, val_start, false)
+        }
+        ContextScanState::ScanningValue {
+            syntax,
+            val_start_rel,
+            cursor_rel,
+            escaped,
+        } => (syntax, cand + val_start_rel, cand + cursor_rel, escaped),
+    };
+
+    let val_end = loop {
+        if cursor >= window.len() {
+            if !is_eof {
+                return ContextEval::NeedMoreBytes(PendingContext {
+                    key_id,
+                    state: ContextScanState::ScanningValue {
+                        syntax,
+                        val_start_rel: val_start - cand,
+                        cursor_rel: cursor - cand,
+                        escaped,
+                    },
+                });
+            }
+            break cursor;
+        }
+
+        let b = window[cursor];
+        // Raw CR/LF ALWAYS ends a single-line value, even immediately after a backslash.
+        if b == b'\r' || b == b'\n' {
+            break cursor;
+        }
+
+        match syntax {
+            ValueSyntax::AuthHeaderLine => {
+                cursor += 1;
+            }
+            ValueSyntax::JsonString => {
+                if escaped {
+                    escaped = false;
+                    cursor += 1;
+                } else if b == b'\\' {
+                    escaped = true;
+                    cursor += 1;
+                } else if b == b'"' {
+                    break cursor;
+                } else {
+                    cursor += 1;
+                }
+            }
+            ValueSyntax::QuotedKv(q) => {
+                if escaped {
+                    escaped = false;
+                    cursor += 1;
+                } else if b == b'\\' {
+                    escaped = true;
+                    cursor += 1;
+                } else if b == q {
+                    break cursor;
+                } else {
+                    cursor += 1;
+                }
+            }
+            ValueSyntax::UnquotedKv | ValueSyntax::QueryValue => {
+                if matches!(b, b' ' | b'\t' | 0x0B | 0x0C) {
+                    break cursor;
+                }
+                if matches!(syntax, ValueSyntax::QueryValue) && matches!(b, b'&' | b'#') {
+                    break cursor;
+                }
+                if escaped {
+                    escaped = false;
+                    cursor += 1;
+                } else if b == b'\\' {
+                    escaped = true;
+                    cursor += 1;
+                } else if b == b'"' {
+                    match window.get(cursor + 1) {
+                        None if !is_eof => {
+                            return ContextEval::NeedMoreBytes(PendingContext {
+                                key_id,
+                                state: ContextScanState::ScanningValue {
+                                    syntax,
+                                    val_start_rel: val_start - cand,
+                                    cursor_rel: cursor - cand,
+                                    escaped,
+                                },
+                            });
+                        }
+                        None => break cursor,
+                        Some(&next) if is_quote_close_follower(next) => break cursor,
+                        Some(_) => cursor += 1,
+                    }
+                } else {
+                    cursor += 1;
+                }
+            }
+        }
+
+        // Only transition to streaming suppression once strictly > MAX_FINDING_BYTES (1025 B)
+        // are confirmed inside the value, preserving exact-span promotion for <= 1024 B tokens.
+        if cursor - val_start > MAX_FINDING_BYTES {
+            let prev2_at_val = advance_prev2_slice(prev2, &window[..val_start]);
+            let sup = ActiveContextSuppression::new_single_line(
+                syntax,
+                key_id,
+                base_offset + val_start as u64,
+                &window[val_start..cursor],
+                prev2_at_val,
+                escaped,
+            );
+            return ContextEval::BeginSuppression {
+                redact_start: val_start,
+                consumed_to: cursor,
+                suppression: Box::new(sup),
+            };
+        }
+    };
+
+    let val_len = val_end - val_start;
+    if val_len < ctx.min_value_len {
+        return ContextEval::NoMatch;
+    }
+    let val_slice = &window[val_start..val_end];
+    if is_non_secret_placeholder(val_slice) {
+        return ContextEval::NoMatch;
+    }
+
+    // Exact-span specificity promotion: if an enabled built-in or custom DFA rule matches
+    // the exact span [val_start, val_end), promote RuleKind + checksum_verified while
+    // retaining context_key for DetailedFinding.
+    match rules.match_primary_exact_span(window, prev2, val_start, val_end, is_eof, dfa_transitions)
+    {
+        ExactSpanMatch::Match {
+            kind,
+            checksum_verified,
+        } => ContextEval::Match {
+            redact_start: val_start,
+            end: val_end,
+            rule: kind,
+            checksum_verified,
+            key_id,
+        },
+        ExactSpanMatch::NeedMore => ContextEval::NeedMoreBytes(PendingContext {
+            key_id,
+            state: ContextScanState::ScanningValue {
+                syntax,
+                val_start_rel: val_start - cand,
+                cursor_rel: val_end - cand,
+                escaped,
+            },
+        }),
+        ExactSpanMatch::None => ContextEval::Match {
+            redact_start: val_start,
+            end: val_end,
+            rule: RuleKind::ContextualField,
+            checksum_verified: false,
+            key_id,
+        },
+    }
+}
+
+pub(crate) enum ExactSpanMatch {
+    Match {
+        kind: RuleKind,
+        checksum_verified: bool,
+    },
+    NeedMore,
+    None,
+}

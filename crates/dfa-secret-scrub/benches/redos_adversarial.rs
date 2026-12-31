@@ -92,6 +92,7 @@ fn build_card_nearmiss(size: usize) -> Vec<u8> {
 
 fn bench_redos(c: &mut Criterion) {
     let engine = Engine::default_ruleset();
+    let strict_engine = Engine::strict_ruleset();
     let custom_engine = Engine::builder()
         .add_custom_rule(CustomRuleSpec {
             name: "AcmeNearMiss".to_string(),
@@ -110,6 +111,10 @@ fn bench_redos(c: &mut Criterion) {
     let card_128k = build_card_nearmiss(SIZE_128K);
     let twos_128k = vec![b'2'; SIZE_128K];
     let custom_nearmiss_128k = repeat_to(b"\"acme_tok_short1234\" ", SIZE_128K);
+    let contextual_empty_128k = repeat_to(
+        b"{\"password\":\"\",\"secret\":\"null\",\"api_key\":\"placeholder\",\"authorization\":\"\"} ",
+        SIZE_128K,
+    );
 
     let mut group = c.benchmark_group("redos_adversarial_128kib");
     group.throughput(Throughput::Bytes(SIZE_128K as u64));
@@ -129,6 +134,9 @@ fn bench_redos(c: &mut Criterion) {
     group.bench_function("custom_rule_nearmiss_128k", |b| {
         b.iter(|| black_box(custom_engine.scan_slice(black_box(&custom_nearmiss_128k))));
     });
+    group.bench_function("contextual_empty_value_storm_128k", |b| {
+        b.iter(|| black_box(strict_engine.scan_slice(black_box(&contextual_empty_128k))));
+    });
     group.finish();
 
     let mut scale = c.benchmark_group("redos_scaling_ladder");
@@ -141,6 +149,17 @@ fn bench_redos(c: &mut Criterion) {
             &data,
             |b, d| {
                 b.iter(|| black_box(engine.scan_slice(black_box(d))));
+            },
+        );
+        let ctx_data = repeat_to(
+            b"{\"password\":\"\",\"secret\":\"null\",\"api_key\":\"placeholder\",\"authorization\":\"\"} ",
+            bytes,
+        );
+        scale.bench_with_input(
+            BenchmarkId::new("contextual_nearmiss", format!("{kib}k")),
+            &ctx_data,
+            |b, d| {
+                b.iter(|| black_box(strict_engine.scan_slice(black_box(d))));
             },
         );
     }

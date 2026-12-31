@@ -20,7 +20,7 @@ pub(crate) fn validate_candidate(rule: RuleKind, candidate: &[u8]) -> Option<boo
         RuleKind::PypiMacaroonToken => validate_pypi_macaroon(candidate).then_some(true),
         RuleKind::JwtThreeSegment => validate_jwt_three_segment(candidate).then_some(true),
         RuleKind::PaymentCardLuhn => validate_payment_card_luhn(candidate).then_some(true),
-        RuleKind::Custom(_) => Some(false),
+        RuleKind::Custom(_) | RuleKind::ContextualField => Some(false),
     }
 }
 
