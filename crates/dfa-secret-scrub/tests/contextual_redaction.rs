@@ -1043,6 +1043,20 @@ fn quoted_strings_ending_with_sensitive_key_and_separator_preserve_valid_json_an
         r#"{"msg":"Missing header Authorization: Bearer "}"#.to_string(),
         r#"["Password:", "token = ", "api_key: ", "Authorization: Bearer "]"#.to_string(),
         r#"{"Password:": "label_value", "api_key: ": "other"}"#.to_string(),
+        r#"{"a":{"label":"Password:"}}"#.to_string(),
+        r#"{"a":{"label":"Password:"},"b":1}"#.to_string(),
+        r#"[{"label":"Password:"}]"#.to_string(),
+        r#"["Password:", 123, true, null]"#.to_string(),
+        r#"{"Password:": 42, "api_key: ": ""}"#.to_string(),
+        r#"{"Password:": {"nested": true}, "api_key: ": ["a"]}"#.to_string(),
+        "{\n  \"label\": \"Password:\",\n  \"ok\": true\n}".to_string(),
+        format!(
+            r#"["Password:", {}]"#,
+            (0..20)
+                .map(|i| format!(r#""item_{i}""#))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
         r#"{"msg":"'Password:'"}"#.to_string(),
         r#"{"msg":"Password: '"}"#.to_string(),
         r#"{"msg":"'api_key: '","ok":true}"#.to_string(),
@@ -1300,6 +1314,367 @@ fn quoted_strings_ending_with_sensitive_key_and_separator_preserve_valid_json_an
             assert_one_byte_parity_and_zero_bleed(&custom_engine, bytes, policy);
         }
     }
+}
+
+#[test]
+fn quoted_values_starting_with_follower_bytes_must_redact() {
+    let engine = Engine::strict_ruleset();
+    let policies = [
+        RedactionPolicy::static_mask(b"[REDACTED]").expect("mask"),
+        RedactionPolicy::rule_tagged(),
+        synth_hmac_policy(91),
+    ];
+    let static_policy = &policies[0];
+    let secret = synth_opaque_secret(20, 901);
+    let pw = "password";
+    let db_pw = "db_password";
+    let db_pw_upper = "DB_PASSWORD";
+    let cli_sec = "client_secret";
+    let xak = "x-api-key";
+    let auth = "Authorization";
+    let mask = "[REDACTED]";
+    let pad80 = " ".repeat(80);
+
+    // 1. All 8 follower bytes (`SP`, `HT`, `VT`, `FF`, `,`, `:`, `]`, `}`) across both quote
+    //    types, `=`/`:` separators, HTTP headers, Authorization (bare and Bearer), YAML,
+    //    embedded single-quoted JSON strings, and >= 64-byte separator whitespace streaming.
+    let follower_bytes: [&str; 8] = [" ", "\t", "\x0b", "\x0c", ",", ":", "]", "}"];
+
+    for first in follower_bytes {
+        let cases: Vec<(String, String)> = vec![
+            (
+                format!(r#"{pw}="{first}{secret}" next=ok"#),
+                format!(r#"{pw}="{mask}" next=ok"#),
+            ),
+            (
+                format!(r#"{pw}: "{first}{secret}""#),
+                format!(r#"{pw}: "{mask}""#),
+            ),
+            (
+                format!(r#"{pw}='{first}{secret}' next=ok"#),
+                format!(r#"{pw}='{mask}' next=ok"#),
+            ),
+            (
+                format!(r#"{pw}='{first}{secret}'"#),
+                format!(r#"{pw}='{mask}'"#),
+            ),
+            (
+                format!("{db_pw}=\"{first}{secret}\"\n"),
+                format!("{db_pw}=\"{mask}\"\n"),
+            ),
+            (
+                format!("{db_pw_upper}=\"{first}{secret}\"\n"),
+                format!("{db_pw_upper}=\"{mask}\"\n"),
+            ),
+            (
+                format!(r#"{cli_sec}="{first}{secret}""#),
+                format!(r#"{cli_sec}="{mask}""#),
+            ),
+            (
+                format!("{xak}: \"{first}{secret}\"\r\n"),
+                format!("{xak}: \"{mask}\"\r\n"),
+            ),
+            (
+                format!("{auth}: \"{first}Bearer {secret}\"\r\n"),
+                format!("{auth}: {mask}\r\n"),
+            ),
+            (
+                format!("{auth}: Bearer \"{first}{secret}\"\r\n"),
+                format!("{auth}: {mask}\r\n"),
+            ),
+            (
+                format!(r#"{pw}:{pad80}"{first}{secret}" ok=1"#),
+                format!(r#"{pw}:{pad80}"{mask}" ok=1"#),
+            ),
+            (
+                format!("{auth}:{pad80}Bearer \"{first}{secret}\"\r\n"),
+                format!("{auth}:{pad80}{mask}\r\n"),
+            ),
+        ];
+
+        for (input, expected_static) in &cases {
+            let bytes = input.as_bytes();
+            let findings = engine.scan_slice(bytes);
+            assert_eq!(findings.len(), 1, "expected 1 finding for {input:?}");
+            let out_static = engine.scrub_slice_with_policy(bytes, static_policy);
+            assert_eq!(
+                String::from_utf8(out_static).expect("utf8"),
+                *expected_static,
+                "static output mismatch for {input:?}"
+            );
+
+            for policy in &policies {
+                let scrubbed = engine.scrub_slice_with_policy(bytes, policy);
+                assert!(
+                    !scrubbed.windows(8).any(|w| w == &secret.as_bytes()[..8]),
+                    "secret leaked for {input:?}"
+                );
+                assert_one_byte_parity_and_zero_bleed(&engine, bytes, policy);
+                if bytes.len() <= 80 {
+                    for cut in 1..bytes.len() {
+                        let (f, out) =
+                            run_stream_with_policy(&engine, bytes, &[cut, bytes.len()], policy);
+                        assert_eq!(f, findings, "cut {cut} findings mismatch on {input:?}");
+                        assert_eq!(out, scrubbed, "cut {cut} output mismatch on {input:?}");
+                    }
+                } else {
+                    // Exhaustive cuts around the quote and first content byte for long-ws cases.
+                    let q_pos = bytes.iter().position(|&b| b == b'"').expect("open quote");
+                    for cut in q_pos.saturating_sub(2)..=(q_pos + 6).min(bytes.len() - 1) {
+                        let (f, out) =
+                            run_stream_with_policy(&engine, bytes, &[cut, bytes.len()], policy);
+                        assert_eq!(f, findings, "long-ws cut {cut} findings mismatch");
+                        assert_eq!(out, scrubbed, "long-ws cut {cut} output mismatch");
+                    }
+                }
+            }
+        }
+
+        // Single-quoted secret starting with a follower byte embedded inside a JSON string
+        // (skip raw control chars `\t`/`\x0b`/`\x0c` that are disallowed unescaped in RFC 8259).
+        if first.as_bytes()[0] >= 0x20 {
+            let embedded = format!(r#"{{"msg":"{pw}='{first}{secret}'"}}"#);
+            let expected_embedded = format!(r#"{{"msg":"{pw}='{mask}'"}}"#);
+            let bytes = embedded.as_bytes();
+            let findings = engine.scan_slice(bytes);
+            assert_eq!(findings.len(), 1, "expected 1 finding for {embedded:?}");
+            let out_static = engine.scrub_slice_with_policy(bytes, static_policy);
+            assert!(
+                is_valid_json(&out_static),
+                "embedded single-quoted follower secret broke JSON: {}",
+                String::from_utf8_lossy(&out_static)
+            );
+            assert_eq!(
+                String::from_utf8(out_static).expect("utf8"),
+                expected_embedded
+            );
+            for policy in &policies {
+                let scrubbed = engine.scrub_slice_with_policy(bytes, policy);
+                assert!(is_valid_json(&scrubbed));
+                assert!(!scrubbed.windows(8).any(|w| w == &secret.as_bytes()[..8]));
+                assert_one_byte_parity_and_zero_bleed(&engine, bytes, policy);
+                for cut in 1..bytes.len() {
+                    let (f, out) =
+                        run_stream_with_policy(&engine, bytes, &[cut, bytes.len()], policy);
+                    assert_eq!(f, findings);
+                    assert_eq!(out, scrubbed);
+                }
+            }
+        }
+    }
+
+    // 2. Adversarial structural, mixed-quote, single-byte, whitespace-only, unterminated,
+    //    and > MAX_QUOTE_PROBE_BYTES / > MAX_FINDING_BYTES secrets MUST all fail closed.
+    let long_secret_350: String = (0..350)
+        .map(|i| (b'a' + ((i * 11 + 3) % 26) as u8) as char)
+        .collect();
+    let long_secret_1200: String = (0..1200)
+        .map(|i| (b'a' + ((i * 7 + 5) % 26) as u8) as char)
+        .collect();
+    let adversarial_cases: Vec<(String, String)> = vec![
+        (
+            format!(r#"{pw}="' {secret}'" next=ok"#),
+            format!(r#"{pw}="{mask}" next=ok"#),
+        ),
+        (
+            format!(r#"{pw}="' {secret}" next=ok"#),
+            format!(r#"{pw}="{mask}" next=ok"#),
+        ),
+        (
+            format!(r#"{pw}='",{secret}"' next=ok"#),
+            format!(r#"{pw}='{mask}' next=ok"#),
+        ),
+        (
+            format!(r#"{pw}='"}}{secret}"' next=ok"#),
+            format!(r#"{pw}='{mask}' next=ok"#),
+        ),
+        (
+            format!(r#"{pw}="}}}}{secret}" next=ok"#),
+            format!(r#"{pw}="{mask}" next=ok"#),
+        ),
+        (
+            format!(r#"{pw}="}},{secret}" next=ok"#),
+            format!(r#"{pw}="{mask}" next=ok"#),
+        ),
+        (
+            format!(r#"{pw}=" ,{secret}" next=ok"#),
+            format!(r#"{pw}="{mask}" next=ok"#),
+        ),
+        (
+            format!(r#"{pw}=" }}{secret}" next=ok"#),
+            format!(r#"{pw}="{mask}" next=ok"#),
+        ),
+        (
+            format!(r#"{pw}=",[1,2,3]" next=ok"#),
+            format!(r#"{pw}="{mask}" next=ok"#),
+        ),
+        (
+            format!(r#"{pw}=",{{\"a\":1}}" next=ok"#),
+            format!(r#"{pw}="{mask}" next=ok"#),
+        ),
+        (
+            format!(r#"{pw}=",123456" next=ok"#),
+            format!(r#"{pw}="{mask}" next=ok"#),
+        ),
+        (
+            format!(r#"{pw}=",123,456" next=ok"#),
+            format!(r#"{pw}="{mask}" next=ok"#),
+        ),
+        (
+            format!(r#"{pw}=":true" next=ok"#),
+            format!(r#"{pw}="{mask}" next=ok"#),
+        ),
+        (
+            format!(r#"{pw}="}}" next=ok"#),
+            format!(r#"{pw}="{mask}" next=ok"#),
+        ),
+        (
+            format!(r#"{pw}="," next=ok"#),
+            format!(r#"{pw}="{mask}" next=ok"#),
+        ),
+        (
+            format!(r#"{pw}="," user="alice""#),
+            format!(r#"{pw}="{mask}" user="alice""#),
+        ),
+        (
+            format!(r#"{pw}=":" user="alice""#),
+            format!(r#"{pw}="{mask}" user="alice""#),
+        ),
+        (
+            format!(r#"{pw}="]" next=ok"#),
+            format!(r#"{pw}="{mask}" next=ok"#),
+        ),
+        (
+            format!(r#"{pw}="   " next=ok"#),
+            format!(r#"{pw}="{mask}" next=ok"#),
+        ),
+        (
+            format!("{pw}=\" {secret}\nnext=ok\n"),
+            format!("{pw}=\"{mask}\nnext=ok\n"),
+        ),
+        (
+            format!(r#"{pw}=" {long_secret_350}" next=ok"#),
+            format!(r#"{pw}="{mask}" next=ok"#),
+        ),
+        (
+            format!(r#"{pw}=" {long_secret_1200}" next=ok"#),
+            format!(r#"{pw}="{mask}" next=ok"#),
+        ),
+    ];
+
+    for (input, expected_static) in &adversarial_cases {
+        let bytes = input.as_bytes();
+        let findings = engine.scan_slice(bytes);
+        assert_eq!(findings.len(), 1, "expected 1 finding for {input:?}");
+        let out_static = engine.scrub_slice_with_policy(bytes, static_policy);
+        assert_eq!(
+            String::from_utf8(out_static).expect("utf8"),
+            *expected_static,
+            "adversarial mismatch for {input:?}"
+        );
+        for policy in &policies {
+            if bytes.len() <= 128 {
+                assert_one_byte_parity_and_zero_bleed(&engine, bytes, policy);
+            } else {
+                let expected = engine.scrub_slice_with_policy(bytes, policy);
+                let (sf, so) = run_stream_with_policy(&engine, bytes, &[1, 7, 19, 64, 300], policy);
+                assert_eq!(sf, findings);
+                assert_eq!(so, expected);
+            }
+        }
+    }
+
+    // 3. Full 98-first-byte x 144-form (14,112-input) sweep covering every printable ASCII
+    //    byte (0x20..=0x7E) plus HT, VT, FF: zero leaks except when `first == quote`
+    //    (empty quoted literal `""` / `''`), with 1-byte and quote-cut streaming parity.
+    let mut first_bytes: Vec<u8> = (0x20u8..=0x7E).collect();
+    first_bytes.extend_from_slice(&[b'\t', 0x0B, 0x0C]);
+    assert_eq!(first_bytes.len(), 98);
+
+    let key_prefixes = [
+        ("password", ""),
+        ("api_key", ""),
+        ("secret", ""),
+        ("x-api-key", ""),
+        ("Authorization", ""),
+        ("Authorization", "Bearer "),
+    ];
+    let seps = ["=", ":", ": ", "=\t"];
+    let quotes = *b"\"'";
+    let suffixes = [" next=ok", "\n", ""];
+
+    let mut total_inputs = 0usize;
+    let mut expected_self_quote_skips = 0usize;
+    let mut buf = Vec::with_capacity(96);
+
+    for &fb in &first_bytes {
+        for &(key, scheme_prefix) in &key_prefixes {
+            for &sep in &seps {
+                for &q in &quotes {
+                    for &suffix in &suffixes {
+                        total_inputs += 1;
+                        buf.clear();
+                        buf.extend_from_slice(key.as_bytes());
+                        buf.extend_from_slice(sep.as_bytes());
+                        buf.extend_from_slice(scheme_prefix.as_bytes());
+                        let q_pos = buf.len();
+                        buf.push(q);
+                        buf.push(fb);
+                        buf.extend_from_slice(secret.as_bytes());
+                        buf.push(q);
+                        buf.extend_from_slice(suffix.as_bytes());
+
+                        let out = engine.scrub_slice(&buf, b"[REDACTED]");
+                        let leaked = out.windows(secret.len()).any(|w| w == secret.as_bytes());
+
+                        if fb == q && !key.eq_ignore_ascii_case("authorization") {
+                            // Empty quoted value `""` / `''` followed by bare text.
+                            if leaked {
+                                expected_self_quote_skips += 1;
+                            }
+                            continue;
+                        }
+
+                        assert!(
+                            !leaked,
+                            "secret leaked in sweep (fb=0x{fb:02x}, key={key}, scheme={scheme_prefix:?}, sep={sep:?}, q={}, suffix={suffix:?}): {:?}",
+                            q as char,
+                            String::from_utf8_lossy(&buf)
+                        );
+
+                        // Verify streaming parity across quote-boundary cuts for all 8 follower bytes
+                        // and mixed-quote bytes, plus sampled 1-byte stream checks.
+                        if is_quote_close_follower_byte(fb) || fb == b'"' || fb == b'\'' {
+                            let expected_f = engine.scan_slice(&buf);
+                            let (f_cut, out_cut) = run_stream_with_policy(
+                                &engine,
+                                &buf,
+                                &[q_pos + 1, buf.len()],
+                                static_policy,
+                            );
+                            assert_eq!(f_cut, expected_f);
+                            assert_eq!(out_cut, out);
+
+                            let (f_1b, out_1b) =
+                                run_stream_with_policy(&engine, &buf, &[1], static_policy);
+                            assert_eq!(f_1b, expected_f);
+                            assert_eq!(out_1b, out);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    assert_eq!(total_inputs, 14_112);
+    assert_eq!(expected_self_quote_skips, 96);
+}
+
+fn is_quote_close_follower_byte(b: u8) -> bool {
+    matches!(
+        b,
+        b',' | b'}' | b']' | b':' | b' ' | b'\t' | 0x0B | 0x0C | b'\r' | b'\n'
+    )
 }
 
 proptest! {

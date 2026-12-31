@@ -1099,42 +1099,704 @@ const AUTH_SCHEME_PREFIXES: &[&[u8]] = &[
     b"api-key",
 ];
 
+/// Bounded lookahead cap for fail-closed closing-quote disambiguation.
+/// Keeps worst-case contextual holdback well below `STREAM_HOLDBACK_BYTES` (`2048` B).
+const MAX_QUOTE_PROBE_BYTES: usize = 256;
+const MAX_STRUCTURAL_PROBE_DEPTH: u8 = 4;
+
 enum ClosingQuoteProbe {
     Closing,
     NotClosing,
     NeedMore,
 }
 
-/// Determines whether a quote byte (`"` or `'`) immediately after a contextual
-/// separator closes an enclosing quoted string (e.g. `{"label":"Password:"}` or
-/// `{"msg":"api_key: "}`) rather than opening a quoted secret value.
+enum StepPos {
+    At(usize),
+    Eof,
+    NeedMore,
+    Limit,
+}
+
+#[inline]
+fn is_inline_ws(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | 0x0B | 0x0C)
+}
+
+#[inline]
+fn is_value_end_after_quote(b: u8, q: u8) -> bool {
+    let other_q = if q == b'"' { b'\'' } else { b'"' };
+    is_quote_close_follower(b) || b == other_q || matches!(b, b';' | b')')
+}
+
+#[inline]
+fn is_quote_open_preceder(b: u8) -> bool {
+    matches!(
+        b,
+        b'=' | b':' | b' ' | b'\t' | 0x0B | 0x0C | b',' | b'(' | b'[' | b'{'
+    )
+}
+
+fn skip_horiz_ws_bounded(window: &[u8], mut i: usize, is_eof: bool, limit: usize) -> StepPos {
+    loop {
+        if i >= limit {
+            return StepPos::Limit;
+        }
+        match window.get(i) {
+            None => {
+                return if is_eof {
+                    StepPos::Eof
+                } else {
+                    StepPos::NeedMore
+                };
+            }
+            Some(&b) if is_horiz_ws(b) => i += 1,
+            Some(_) => return StepPos::At(i),
+        }
+    }
+}
+
+fn scan_quoted_string_bounded(
+    window: &[u8],
+    open_q_pos: usize,
+    q: u8,
+    is_eof: bool,
+    limit: usize,
+) -> StepPos {
+    let mut i = open_q_pos + 1;
+    let mut escaped = false;
+    loop {
+        if i >= limit {
+            return StepPos::Limit;
+        }
+        match window.get(i) {
+            None => {
+                return if is_eof {
+                    StepPos::Eof
+                } else {
+                    StepPos::NeedMore
+                };
+            }
+            Some(&b) => {
+                if b == b'\r' || b == b'\n' {
+                    return StepPos::Eof;
+                }
+                if escaped {
+                    escaped = false;
+                    i += 1;
+                } else if b == b'\\' {
+                    escaped = true;
+                    i += 1;
+                } else if b == q {
+                    return StepPos::At(i);
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    }
+}
+
+fn scan_json_literal_or_number_bounded(
+    window: &[u8],
+    start: usize,
+    is_eof: bool,
+    limit: usize,
+) -> StepPos {
+    let first = window[start];
+    let lit: Option<&[u8]> = match first {
+        b't' => Some(b"true"),
+        b'f' => Some(b"false"),
+        b'n' => Some(b"null"),
+        _ => None,
+    };
+    if let Some(word) = lit {
+        let end = start + word.len();
+        if end > limit {
+            return StepPos::Limit;
+        }
+        let rem = &window[start..];
+        if rem.len() < word.len() {
+            return if word.starts_with(rem) && !is_eof {
+                StepPos::NeedMore
+            } else {
+                StepPos::Limit
+            };
+        }
+        return if &rem[..word.len()] == word {
+            StepPos::At(end)
+        } else {
+            StepPos::Limit
+        };
+    }
+
+    let mut i = start;
+    if first == b'-' {
+        i += 1;
+    }
+    let mut saw_int_digit = false;
+    loop {
+        if i >= limit {
+            return StepPos::Limit;
+        }
+        match window.get(i) {
+            None => {
+                return if !is_eof {
+                    StepPos::NeedMore
+                } else if saw_int_digit {
+                    StepPos::At(i)
+                } else {
+                    StepPos::Limit
+                };
+            }
+            Some(&b) if b.is_ascii_digit() => {
+                saw_int_digit = true;
+                i += 1;
+            }
+            Some(_) => break,
+        }
+    }
+    if !saw_int_digit {
+        return StepPos::Limit;
+    }
+
+    if window.get(i) == Some(&b'.') {
+        i += 1;
+        let mut saw_frac_digit = false;
+        loop {
+            if i >= limit {
+                return StepPos::Limit;
+            }
+            match window.get(i) {
+                None => {
+                    return if !is_eof {
+                        StepPos::NeedMore
+                    } else if saw_frac_digit {
+                        StepPos::At(i)
+                    } else {
+                        StepPos::Limit
+                    };
+                }
+                Some(&b) if b.is_ascii_digit() => {
+                    saw_frac_digit = true;
+                    i += 1;
+                }
+                Some(_) => break,
+            }
+        }
+        if !saw_frac_digit {
+            return StepPos::Limit;
+        }
+    }
+
+    if matches!(window.get(i), Some(&b'e' | &b'E')) {
+        i += 1;
+        if i >= limit {
+            return StepPos::Limit;
+        }
+        match window.get(i) {
+            None => {
+                return if is_eof {
+                    StepPos::Limit
+                } else {
+                    StepPos::NeedMore
+                };
+            }
+            Some(&b'+' | &b'-') => i += 1,
+            Some(_) => {}
+        }
+        let mut saw_exp_digit = false;
+        loop {
+            if i >= limit {
+                return StepPos::Limit;
+            }
+            match window.get(i) {
+                None => {
+                    return if !is_eof {
+                        StepPos::NeedMore
+                    } else if saw_exp_digit {
+                        StepPos::At(i)
+                    } else {
+                        StepPos::Limit
+                    };
+                }
+                Some(&b) if b.is_ascii_digit() => {
+                    saw_exp_digit = true;
+                    i += 1;
+                }
+                Some(_) => break,
+            }
+        }
+        if !saw_exp_digit {
+            return StepPos::Limit;
+        }
+    }
+
+    StepPos::At(i)
+}
+
+fn probe_closing_delims(
+    window: &[u8],
+    mut i: usize,
+    q: u8,
+    is_eof: bool,
+    limit: usize,
+    depth: u8,
+) -> ClosingQuoteProbe {
+    if depth >= MAX_STRUCTURAL_PROBE_DEPTH {
+        return ClosingQuoteProbe::NotClosing;
+    }
+    let mut saw_ws_after_delim = false;
+    loop {
+        if i >= limit {
+            return ClosingQuoteProbe::NotClosing;
+        }
+        match window.get(i) {
+            None => {
+                return if is_eof {
+                    ClosingQuoteProbe::Closing
+                } else {
+                    ClosingQuoteProbe::NeedMore
+                };
+            }
+            Some(b'}' | b']') => {
+                saw_ws_after_delim = false;
+                i += 1;
+            }
+            Some(&b) if is_horiz_ws(b) => {
+                saw_ws_after_delim = true;
+                i += 1;
+            }
+            Some(b'\r' | b'\n') => return ClosingQuoteProbe::Closing,
+            Some(b',') => {
+                return probe_after_sep(window, i, q, is_eof, limit, depth + 1);
+            }
+            Some(b'{' | b'[') if saw_ws_after_delim => {
+                return probe_open_container(window, i, q, is_eof, limit, depth + 1);
+            }
+            Some(_) => return ClosingQuoteProbe::NotClosing,
+        }
+    }
+}
+
+fn probe_open_container(
+    window: &[u8],
+    pos: usize,
+    q: u8,
+    is_eof: bool,
+    limit: usize,
+    depth: u8,
+) -> ClosingQuoteProbe {
+    if depth >= MAX_STRUCTURAL_PROBE_DEPTH {
+        return ClosingQuoteProbe::NotClosing;
+    }
+    let open = window[pos];
+    let close = if open == b'{' { b'}' } else { b']' };
+    let i = match skip_horiz_ws_bounded(window, pos + 1, is_eof, limit) {
+        StepPos::At(p) => p,
+        StepPos::NeedMore => return ClosingQuoteProbe::NeedMore,
+        StepPos::Eof | StepPos::Limit => return ClosingQuoteProbe::NotClosing,
+    };
+    let b = window[i];
+    if b == b'\r' || b == b'\n' {
+        return ClosingQuoteProbe::Closing;
+    }
+    if b == close {
+        return probe_closing_delims(window, i, q, is_eof, limit, depth + 1);
+    }
+    if open == b'{' {
+        if b != q {
+            return ClosingQuoteProbe::NotClosing;
+        }
+        let close_q = match scan_quoted_string_bounded(window, i, q, is_eof, limit) {
+            StepPos::At(p) => p,
+            StepPos::NeedMore => return ClosingQuoteProbe::NeedMore,
+            StepPos::Eof | StepPos::Limit => return ClosingQuoteProbe::NotClosing,
+        };
+        let after = match skip_horiz_ws_bounded(window, close_q + 1, is_eof, limit) {
+            StepPos::At(p) => p,
+            StepPos::NeedMore => return ClosingQuoteProbe::NeedMore,
+            StepPos::Eof | StepPos::Limit => return ClosingQuoteProbe::NotClosing,
+        };
+        return if window[after] == b':' {
+            ClosingQuoteProbe::Closing
+        } else {
+            ClosingQuoteProbe::NotClosing
+        };
+    }
+
+    if b == q {
+        let close_q = match scan_quoted_string_bounded(window, i, q, is_eof, limit) {
+            StepPos::At(p) => p,
+            StepPos::NeedMore => return ClosingQuoteProbe::NeedMore,
+            StepPos::Eof | StepPos::Limit => return ClosingQuoteProbe::NotClosing,
+        };
+        let after = match skip_horiz_ws_bounded(window, close_q + 1, is_eof, limit) {
+            StepPos::At(p) => p,
+            StepPos::NeedMore => return ClosingQuoteProbe::NeedMore,
+            StepPos::Eof | StepPos::Limit => return ClosingQuoteProbe::NotClosing,
+        };
+        return match window[after] {
+            b'\r' | b'\n' => ClosingQuoteProbe::Closing,
+            b']' => probe_closing_delims(window, after, q, is_eof, limit, depth + 1),
+            b',' => probe_after_sep(window, after, q, is_eof, limit, depth + 1),
+            _ => ClosingQuoteProbe::NotClosing,
+        };
+    }
+
+    if matches!(b, b't' | b'f' | b'n' | b'-' | b'0'..=b'9') {
+        return match scan_json_literal_or_number_bounded(window, i, is_eof, limit) {
+            StepPos::At(end) => {
+                let after = match skip_horiz_ws_bounded(window, end, is_eof, limit) {
+                    StepPos::At(p) => p,
+                    StepPos::NeedMore => return ClosingQuoteProbe::NeedMore,
+                    StepPos::Eof | StepPos::Limit => return ClosingQuoteProbe::NotClosing,
+                };
+                match window[after] {
+                    b'\r' | b'\n' => ClosingQuoteProbe::Closing,
+                    b']' => probe_closing_delims(window, after, q, is_eof, limit, depth + 1),
+                    b',' => probe_after_sep(window, after, q, is_eof, limit, depth + 1),
+                    _ => ClosingQuoteProbe::NotClosing,
+                }
+            }
+            StepPos::NeedMore => ClosingQuoteProbe::NeedMore,
+            StepPos::Eof | StepPos::Limit => ClosingQuoteProbe::NotClosing,
+        };
+    }
+
+    ClosingQuoteProbe::NotClosing
+}
+
+fn probe_after_sep(
+    window: &[u8],
+    sep_pos: usize,
+    q: u8,
+    is_eof: bool,
+    limit: usize,
+    depth: u8,
+) -> ClosingQuoteProbe {
+    if depth >= MAX_STRUCTURAL_PROBE_DEPTH {
+        return ClosingQuoteProbe::NotClosing;
+    }
+    let mut cur_sep_pos = sep_pos;
+    let mut verified_quoted_elems = 0usize;
+    loop {
+        let sep_b = window[cur_sep_pos];
+        let i = match skip_horiz_ws_bounded(window, cur_sep_pos + 1, is_eof, limit) {
+            StepPos::At(pos) => pos,
+            StepPos::NeedMore => return ClosingQuoteProbe::NeedMore,
+            StepPos::Eof | StepPos::Limit => return ClosingQuoteProbe::NotClosing,
+        };
+
+        let b = window[i];
+        if b == b'\r' || b == b'\n' {
+            return ClosingQuoteProbe::Closing;
+        }
+
+        if b == q {
+            let close_pos = match scan_quoted_string_bounded(window, i, q, is_eof, limit) {
+                StepPos::At(pos) => pos,
+                StepPos::NeedMore => return ClosingQuoteProbe::NeedMore,
+                StepPos::Eof | StepPos::Limit => return ClosingQuoteProbe::NotClosing,
+            };
+            let after = match skip_horiz_ws_bounded(window, close_pos + 1, is_eof, limit) {
+                StepPos::At(pos) => pos,
+                StepPos::NeedMore => return ClosingQuoteProbe::NeedMore,
+                StepPos::Eof | StepPos::Limit => return ClosingQuoteProbe::NotClosing,
+            };
+            let next_b = window[after];
+            if sep_b == b':' {
+                match next_b {
+                    b'\r' | b'\n' => return ClosingQuoteProbe::Closing,
+                    b'}' => {
+                        return probe_closing_delims(window, after, q, is_eof, limit, depth + 1);
+                    }
+                    b',' => {
+                        cur_sep_pos = after;
+                        continue;
+                    }
+                    _ => return ClosingQuoteProbe::NotClosing,
+                }
+            } else {
+                match next_b {
+                    b'\r' | b'\n' | b':' => return ClosingQuoteProbe::Closing,
+                    b']' => {
+                        return probe_closing_delims(window, after, q, is_eof, limit, depth + 1);
+                    }
+                    b',' => {
+                        verified_quoted_elems += 1;
+                        if verified_quoted_elems >= 2 {
+                            return ClosingQuoteProbe::Closing;
+                        }
+                        cur_sep_pos = after;
+                        continue;
+                    }
+                    _ => return ClosingQuoteProbe::NotClosing,
+                }
+            }
+        }
+
+        if b == b'{' || b == b'[' {
+            return probe_open_container(window, i, q, is_eof, limit, depth + 1);
+        }
+
+        if matches!(b, b't' | b'f' | b'n' | b'-' | b'0'..=b'9') {
+            match scan_json_literal_or_number_bounded(window, i, is_eof, limit) {
+                StepPos::At(end) => {
+                    let after = match skip_horiz_ws_bounded(window, end, is_eof, limit) {
+                        StepPos::At(pos) => pos,
+                        StepPos::NeedMore => return ClosingQuoteProbe::NeedMore,
+                        StepPos::Eof | StepPos::Limit => return ClosingQuoteProbe::NotClosing,
+                    };
+                    let next_b = window[after];
+                    if sep_b == b':' {
+                        match next_b {
+                            b'\r' | b'\n' => return ClosingQuoteProbe::Closing,
+                            b'}' => {
+                                return probe_closing_delims(
+                                    window,
+                                    after,
+                                    q,
+                                    is_eof,
+                                    limit,
+                                    depth + 1,
+                                );
+                            }
+                            b',' => {
+                                cur_sep_pos = after;
+                                continue;
+                            }
+                            _ => return ClosingQuoteProbe::NotClosing,
+                        }
+                    } else {
+                        match next_b {
+                            b'\r' | b'\n' => return ClosingQuoteProbe::Closing,
+                            b']' => {
+                                return probe_closing_delims(
+                                    window,
+                                    after,
+                                    q,
+                                    is_eof,
+                                    limit,
+                                    depth + 1,
+                                );
+                            }
+                            b',' => {
+                                cur_sep_pos = after;
+                                continue;
+                            }
+                            _ => return ClosingQuoteProbe::NotClosing,
+                        }
+                    }
+                }
+                StepPos::NeedMore => return ClosingQuoteProbe::NeedMore,
+                StepPos::Eof | StepPos::Limit => {}
+            }
+        }
+
+        // Unquoted identifier immediately before `}` / `]` (with no closing quote on the line),
+        // preserving custom-prefix rescanning directly after a closing quote.
+        if sep_b == b',' && (b.is_ascii_alphabetic() || b == b'_') {
+            let mut k = i + 1;
+            loop {
+                if k >= limit {
+                    return ClosingQuoteProbe::NotClosing;
+                }
+                match window.get(k) {
+                    None => {
+                        return if is_eof {
+                            ClosingQuoteProbe::NotClosing
+                        } else {
+                            ClosingQuoteProbe::NeedMore
+                        };
+                    }
+                    Some(&c) if c.is_ascii_alphanumeric() || c == b'_' => k += 1,
+                    Some(&c) if c == b'}' || c == b']' => {
+                        return probe_closing_delims(window, k, q, is_eof, limit, depth + 1);
+                    }
+                    Some(_) => return ClosingQuoteProbe::NotClosing,
+                }
+            }
+        }
+
+        return ClosingQuoteProbe::NotClosing;
+    }
+}
+
+fn probe_after_whitespace_quote(
+    window: &[u8],
+    ws_start: usize,
+    q: u8,
+    is_eof: bool,
+    limit: usize,
+) -> ClosingQuoteProbe {
+    let mut i = ws_start;
+    loop {
+        if i >= limit {
+            return ClosingQuoteProbe::NotClosing;
+        }
+        match window.get(i) {
+            None => {
+                return if is_eof {
+                    ClosingQuoteProbe::Closing
+                } else {
+                    ClosingQuoteProbe::NeedMore
+                };
+            }
+            Some(&b) if is_inline_ws(b) => i += 1,
+            Some(_) => break,
+        }
+    }
+
+    let first_non_ws = window[i];
+    if first_non_ws == b'\r' || first_non_ws == b'\n' {
+        return ClosingQuoteProbe::Closing;
+    }
+    if first_non_ws == b'}' || first_non_ws == b']' {
+        return probe_closing_delims(window, i, q, is_eof, limit, 0);
+    }
+    if first_non_ws == b',' || first_non_ws == b':' {
+        return probe_after_sep(window, i, q, is_eof, limit, 0);
+    }
+    if first_non_ws == q {
+        return match window.get(i + 1) {
+            None => {
+                if is_eof {
+                    ClosingQuoteProbe::NotClosing
+                } else {
+                    ClosingQuoteProbe::NeedMore
+                }
+            }
+            Some(&after_q) if is_value_end_after_quote(after_q, q) => ClosingQuoteProbe::NotClosing,
+            Some(_) => ClosingQuoteProbe::Closing,
+        };
+    }
+
+    // Scan to the first unescaped matching quote on the same line. Any value that
+    // ends on `q` followed by a value-end delimiter, CR/LF, EOF, or the other quote
+    // (or hits CR/LF, EOF, or the lookahead cap without an opening-quote transition)
+    // fails closed to `NotClosing`.
+    let mut j = i;
+    let mut escaped = false;
+    loop {
+        if j >= limit {
+            return ClosingQuoteProbe::NotClosing;
+        }
+        match window.get(j) {
+            None => {
+                return if is_eof {
+                    ClosingQuoteProbe::NotClosing
+                } else {
+                    ClosingQuoteProbe::NeedMore
+                };
+            }
+            Some(&b) => {
+                if b == b'\r' || b == b'\n' {
+                    return ClosingQuoteProbe::NotClosing;
+                }
+                if escaped {
+                    escaped = false;
+                    j += 1;
+                } else if b == b'\\' {
+                    escaped = true;
+                    j += 1;
+                } else if b == q {
+                    return match window.get(j + 1) {
+                        None => {
+                            if is_eof {
+                                ClosingQuoteProbe::NotClosing
+                            } else {
+                                ClosingQuoteProbe::NeedMore
+                            }
+                        }
+                        Some(&after_q) if is_value_end_after_quote(after_q, q) => {
+                            ClosingQuoteProbe::NotClosing
+                        }
+                        Some(_) if j > ws_start && is_quote_open_preceder(window[j - 1]) => {
+                            ClosingQuoteProbe::Closing
+                        }
+                        Some(_) => ClosingQuoteProbe::NotClosing,
+                    };
+                } else {
+                    j += 1;
+                }
+            }
+        }
+    }
+}
+
+/// Fail-closed bounded lookahead determining whether a quote byte (`"` or `'`)
+/// immediately after a contextual separator (or bare auth scheme) closes an
+/// enclosing quoted string rather than opening a quoted secret value whose first
+/// content byte happens to be whitespace or structural punctuation.
 fn probe_closing_quote(window: &[u8], quote_pos: usize, is_eof: bool) -> ClosingQuoteProbe {
+    probe_closing_quote_inner(window, quote_pos, is_eof, true)
+}
+
+fn probe_closing_quote_inner(
+    window: &[u8],
+    quote_pos: usize,
+    is_eof: bool,
+    allow_nested: bool,
+) -> ClosingQuoteProbe {
     let q = window[quote_pos];
     debug_assert!(q == b'"' || q == b'\'');
-    match window.get(quote_pos + 1) {
+    let next_pos = quote_pos + 1;
+    let next = match window.get(next_pos) {
         None => {
-            if is_eof {
+            return if is_eof {
                 ClosingQuoteProbe::Closing
             } else {
                 ClosingQuoteProbe::NeedMore
-            }
+            };
         }
-        Some(&next) if is_quote_close_follower(next) => ClosingQuoteProbe::Closing,
-        Some(&next) if (q == b'\'' && next == b'"') || (q == b'"' && next == b'\'') => {
-            match window.get(quote_pos + 2) {
-                None => {
-                    if is_eof {
-                        ClosingQuoteProbe::Closing
-                    } else {
-                        ClosingQuoteProbe::NeedMore
-                    }
-                }
-                Some(&after) if is_quote_close_follower(after) => ClosingQuoteProbe::Closing,
-                Some(_) => ClosingQuoteProbe::NotClosing,
-            }
-        }
-        Some(_) => ClosingQuoteProbe::NotClosing,
+        Some(&b) => b,
+    };
+
+    if next == b'\r' || next == b'\n' {
+        return ClosingQuoteProbe::Closing;
     }
+
+    let limit = next_pos + MAX_QUOTE_PROBE_BYTES;
+
+    if is_inline_ws(next) {
+        if !allow_nested {
+            if !is_horiz_ws(next) {
+                return ClosingQuoteProbe::NotClosing;
+            }
+            let i = match skip_horiz_ws_bounded(window, next_pos, is_eof, limit) {
+                StepPos::At(p) => p,
+                StepPos::Eof => return ClosingQuoteProbe::Closing,
+                StepPos::NeedMore => return ClosingQuoteProbe::NeedMore,
+                StepPos::Limit => return ClosingQuoteProbe::NotClosing,
+            };
+            let b = window[i];
+            if b == b'\r' || b == b'\n' {
+                return ClosingQuoteProbe::Closing;
+            }
+            if b == b'}' || b == b']' {
+                return probe_closing_delims(window, i, q, is_eof, limit, 0);
+            }
+            if b == b',' || b == b':' {
+                return probe_after_sep(window, i, q, is_eof, limit, 0);
+            }
+            return ClosingQuoteProbe::NotClosing;
+        }
+        return probe_after_whitespace_quote(window, next_pos, q, is_eof, limit);
+    }
+
+    if next == b'}' || next == b']' {
+        return probe_closing_delims(window, next_pos, q, is_eof, limit, 0);
+    }
+
+    if next == b',' || next == b':' {
+        return probe_after_sep(window, next_pos, q, is_eof, limit, 0);
+    }
+
+    if allow_nested && ((q == b'\'' && next == b'"') || (q == b'"' && next == b'\'')) {
+        return probe_closing_quote_inner(window, next_pos, is_eof, false);
+    }
+
+    ClosingQuoteProbe::NotClosing
 }
 
 enum EmptyAuthSchemeProbe {
