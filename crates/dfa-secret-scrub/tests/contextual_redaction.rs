@@ -1287,6 +1287,8 @@ fn quoted_strings_ending_with_sensitive_key_and_separator_preserve_valid_json_an
 
     // 4. Custom prefix starting with `"` immediately after a closing quote (both short and
     //    > MAX_SEPARATOR_WS whitespace) preserves exact slice == stream parity.
+    //    Non-JSON `,zz<tail>}` fails closed as ContextualField (redacted with zero leak), while
+    //    valid JSON `,"zz<tail>":1` resolves the closing quote and rescans `"` as Custom(0).
     let custom_engine = Engine::builder()
         .with_context_config(ContextConfig::default())
         .add_custom_rule(CustomRuleSpec {
@@ -1309,9 +1311,35 @@ fn quoted_strings_ending_with_sensitive_key_and_separator_preserve_valid_json_an
         let bytes = sample.as_bytes();
         let findings = custom_engine.scan_slice(bytes);
         assert_eq!(findings.len(), 1);
-        assert_eq!(findings[0].rule, RuleKind::Custom(0));
+        assert_eq!(findings[0].rule, RuleKind::ContextualField);
         for policy in &policies {
             assert_one_byte_parity_and_zero_bleed(&custom_engine, bytes, policy);
+        }
+    }
+
+    let valid_json_custom_engine = Engine::builder()
+        .with_context_config(ContextConfig::default())
+        .add_custom_rule(CustomRuleSpec {
+            name: "QuotedJsonKeyAfterClose".to_string(),
+            prefixes: vec![b"\",\"zz".to_vec()],
+            pattern: r##"","zz[a-z]{8}""##.to_string(),
+            max_len: 20,
+            boundary: BoundaryMode::None,
+        })
+        .expect("custom")
+        .build()
+        .expect("build");
+    for sample in [
+        format!(r#"{{"msg":"{ak}: ","zz{custom_tail}":1}}"#),
+        format!(r#"{{"msg":"{ak}:{pad80}","zz{custom_tail}":1}}"#),
+    ] {
+        let bytes = sample.as_bytes();
+        assert!(is_valid_json(bytes));
+        let findings = valid_json_custom_engine.scan_slice(bytes);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].rule, RuleKind::Custom(0));
+        for policy in &policies {
+            assert_one_byte_parity_and_zero_bleed(&valid_json_custom_engine, bytes, policy);
         }
     }
 }
@@ -1675,6 +1703,357 @@ fn is_quote_close_follower_byte(b: u8) -> bool {
         b,
         b',' | b'}' | b']' | b':' | b' ' | b'\t' | 0x0B | 0x0C | b'\r' | b'\n'
     )
+}
+
+#[test]
+fn glued_non_delimiter_and_unterminated_fragment_shapes_fail_closed() {
+    let engine = Engine::strict_ruleset();
+    let policies = [
+        RedactionPolicy::static_mask(b"[REDACTED]").expect("mask"),
+        RedactionPolicy::rule_tagged(),
+        synth_hmac_policy(97),
+    ];
+    let static_policy = &policies[0];
+    let secret = synth_opaque_secret(20, 951);
+    let secret_250: String = (0..250)
+        .map(|i| (b'a' + ((i * 13 + 7) % 26) as u8) as char)
+        .collect();
+    let secret_260: String = (0..260)
+        .map(|i| (b'a' + ((i * 17 + 3) % 26) as u8) as char)
+        .collect();
+    let digits_12: String = (0..12)
+        .map(|i| (b'0' + ((i * 7 + 1) % 10) as u8) as char)
+        .collect();
+    let pw = "password";
+    let db_pw_upper = "DB_PASSWORD";
+    let ak = "api_key";
+    let sec = "secret";
+    let auth = "Authorization";
+    let mask = "[REDACTED]";
+    let pad80 = " ".repeat(80);
+
+    // 1. Whitespace-led values whose closing quote is glued to a non-delimiter, plus controls.
+    let glued_cases: Vec<(String, String, &str)> = vec![
+        (
+            format!(r#"{ak}=" {secret} ".strip()"#),
+            format!(r#"{ak}="{mask}".strip()"#),
+            &secret,
+        ),
+        (
+            format!(r#"db.connect(user="bob", {pw}=" {secret} ".strip())"#),
+            format!(r#"db.connect(user="bob", {pw}="{mask}".strip())"#),
+            &secret,
+        ),
+        (
+            format!(r#"{pw}=' {secret} '.trim()"#),
+            format!(r#"{pw}='{mask}'.trim()"#),
+            &secret,
+        ),
+        (
+            format!(r#"{sec}=" {secret} "+suffix"#),
+            format!(r#"{sec}="{mask}"+suffix"#),
+            &secret,
+        ),
+        (
+            format!(r#"export {db_pw_upper}=" {secret}="&& ./run"#),
+            format!(r#"export {db_pw_upper}="{mask}"&& ./run"#),
+            &secret,
+        ),
+        (
+            format!(r#"{pw}=" {secret}:"x"#),
+            format!(r#"{pw}="{mask}"x"#),
+            &secret,
+        ),
+        (
+            format!(r#"{pw}:{pad80}" {secret}="x"#),
+            format!(r#"{pw}:{pad80}"{mask}"x"#),
+            &secret,
+        ),
+        (
+            format!(r#"{pw}=" {secret_250}="x"#),
+            format!(r#"{pw}="{mask}"x"#),
+            &secret_250,
+        ),
+        (
+            format!(r#"{pw}="{secret} ".strip()"#),
+            format!(r#"{pw}="{mask}".strip()"#),
+            &secret,
+        ),
+        (
+            format!(r#"{pw}=" {secret_260}="x"#),
+            format!(r#"{pw}="{mask}"x"#),
+            &secret_260,
+        ),
+        (
+            format!(r#"{pw}="   ".strip()"#),
+            format!(r#"{pw}="{mask}".strip()"#),
+            "   ",
+        ),
+        (
+            format!(r#"{auth}: Bearer " {secret} ".strip()"#),
+            format!(r#"{auth}: {mask}"#),
+            &secret,
+        ),
+        (
+            format!(r#"{{"msg":"{pw}=' {secret} '.trim()"}}"#),
+            format!(r#"{{"msg":"{pw}='{mask}'.trim()"}}"#),
+            &secret,
+        ),
+    ];
+
+    // 2. Unterminated JSON-like fragments containing ordinary bytes before CR/LF/EOF, plus control.
+    let unterminated_cases: Vec<(String, String, &str)> = vec![
+        (
+            format!(r#"{pw}=",{secret}}}"#),
+            format!(r#"{pw}="{mask}"#),
+            &secret,
+        ),
+        (
+            format!("{pw}=\",{secret}]\n"),
+            format!("{pw}=\"{mask}\n"),
+            &secret,
+        ),
+        (
+            format!("{pw}=\",{digits_12}\n"),
+            format!("{pw}=\"{mask}\n"),
+            &digits_12,
+        ),
+        (
+            format!(r#"{pw}=":{digits_12}}}"#),
+            format!(r#"{pw}="{mask}"#),
+            &digits_12,
+        ),
+        (
+            format!(r#"{pw}="}},{secret}}}"#),
+            format!(r#"{pw}="{mask}"#),
+            &secret,
+        ),
+        (
+            format!(r#"{pw}=" ,{secret}}}"#),
+            format!(r#"{pw}="{mask}"#),
+            &secret,
+        ),
+        (
+            format!(r#"{pw}="}} {secret}"#),
+            format!(r#"{pw}="{mask}"#),
+            &secret,
+        ),
+        (
+            format!(r#"{pw}=",{digits_12}]"#),
+            format!(r#"{pw}="{mask}"#),
+            &digits_12,
+        ),
+        (
+            format!("{pw}=\":{digits_12}\n"),
+            format!("{pw}=\"{mask}\n"),
+            &digits_12,
+        ),
+        (
+            format!(r#"{pw}="}},{digits_12}]"#),
+            format!(r#"{pw}="{mask}"#),
+            &digits_12,
+        ),
+        (
+            format!("{pw}=\",{digits_12},\n"),
+            format!("{pw}=\"{mask}\n"),
+            &digits_12,
+        ),
+        (
+            format!("{pw}=\",[{digits_12}]\n"),
+            format!("{pw}=\"{mask}\n"),
+            &digits_12,
+        ),
+        (
+            format!("{auth}: Bearer \",[{digits_12},\n"),
+            format!("{auth}: {mask}\n"),
+            &digits_12,
+        ),
+    ];
+
+    for (input, expected_static, needle) in glued_cases.iter().chain(unterminated_cases.iter()) {
+        let bytes = input.as_bytes();
+        let findings = engine.scan_slice(bytes);
+        assert_eq!(findings.len(), 1, "expected 1 finding for {input:?}");
+        let out_static = engine.scrub_slice_with_policy(bytes, static_policy);
+        assert_eq!(
+            String::from_utf8(out_static).expect("utf8"),
+            *expected_static,
+            "static output mismatch for {input:?}"
+        );
+
+        let check_slice = &needle.as_bytes()[..needle.len().min(8)];
+        for policy in &policies {
+            let scrubbed = engine.scrub_slice_with_policy(bytes, policy);
+            if check_slice.len() >= 8 {
+                assert!(
+                    !scrubbed
+                        .windows(check_slice.len())
+                        .any(|w| w == check_slice),
+                    "secret leaked for {input:?}"
+                );
+            }
+            assert_one_byte_parity_and_zero_bleed(&engine, bytes, policy);
+            if bytes.len() <= 96 {
+                for cut in 1..bytes.len() {
+                    let (f, out) =
+                        run_stream_with_policy(&engine, bytes, &[cut, bytes.len()], policy);
+                    assert_eq!(f, findings, "cut {cut} findings mismatch on {input:?}");
+                    assert_eq!(out, scrubbed, "cut {cut} output mismatch on {input:?}");
+                }
+            } else {
+                // Exhaustive cuts around opening quote and tail boundary for long cases.
+                let q_pos = bytes
+                    .iter()
+                    .position(|&b| b == b'"' || b == b'\'')
+                    .expect("quote");
+                for cut in (q_pos.saturating_sub(2)..=(q_pos + 6).min(bytes.len() - 1))
+                    .chain(bytes.len().saturating_sub(8)..bytes.len())
+                {
+                    let (f, out) =
+                        run_stream_with_policy(&engine, bytes, &[cut, bytes.len()], policy);
+                    assert_eq!(f, findings, "long cut {cut} findings mismatch");
+                    assert_eq!(out, scrubbed, "long cut {cut} output mismatch");
+                }
+            }
+        }
+    }
+
+    // 3. Deterministic seeded fuzz over glued non-delimiters after closing quotes AND
+    //    unterminated JSON-like fragments: 0 leaks and 100% slice == stream parity.
+    let ws_firsts: [u8; 4] = [b' ', b'\t', 0x0B, 0x0C];
+    let last_bytes: &[u8] = b" \t\x0b\x0c=:,([{aZ9";
+    let glued_ops: &[u8] = b".+&|#/>!?@*~-_aZ0";
+    let base62: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    let forms: [(&str, &str, &str); 6] = [
+        ("password", "=", ""),
+        ("api_key", ": ", ""),
+        ("x-api-key", ": ", ""),
+        ("Authorization", ": ", ""),
+        ("Authorization", ": ", "Bearer "),
+        ("password", &format!(":{pad80}"), ""),
+    ];
+
+    let mut rng: u64 = 0x5EED_CAFE_1234_5679;
+    let mut next_u64 = || -> u64 {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+
+    let mut buf = Vec::with_capacity(192);
+    let mut tok = Vec::with_capacity(24);
+
+    // 3a. 4,096 glued-non-delimiter trials (plain KV, headers, Auth/Bearer, >=64B ws, JSON-embedded `'...'`).
+    for trial in 0..4096usize {
+        tok.clear();
+        for _ in 0..14 {
+            tok.push(base62[(next_u64() as usize) % base62.len()]);
+        }
+        let fb = ws_firsts[(next_u64() as usize) % ws_firsts.len()];
+        let lb = last_bytes[(next_u64() as usize) % last_bytes.len()];
+        let op = glued_ops[(next_u64() as usize) % glued_ops.len()];
+        let embedded_json = trial % 6 == 5 && fb == b' ' && lb >= 0x20;
+
+        buf.clear();
+        let q: u8;
+        let q_pos: usize;
+        if embedded_json {
+            q = b'\'';
+            buf.extend_from_slice(b"{\"msg\":\"");
+            buf.extend_from_slice(pw.as_bytes());
+            buf.push(b'=');
+            q_pos = buf.len();
+            buf.push(q);
+            buf.push(fb);
+            buf.extend_from_slice(&tok);
+            buf.push(lb);
+            buf.push(q);
+            buf.push(op);
+            buf.extend_from_slice(b"tail\"}");
+        } else {
+            let (key, sep, scheme) = forms[trial % forms.len()];
+            q = if (next_u64() & 1) == 0 { b'"' } else { b'\'' };
+            buf.extend_from_slice(key.as_bytes());
+            buf.extend_from_slice(sep.as_bytes());
+            buf.extend_from_slice(scheme.as_bytes());
+            q_pos = buf.len();
+            buf.push(q);
+            buf.push(fb);
+            buf.extend_from_slice(&tok);
+            buf.push(lb);
+            buf.push(q);
+            buf.push(op);
+            buf.extend_from_slice(b"tail");
+            if (next_u64() & 1) == 0 {
+                buf.extend_from_slice(b"\r\n");
+            }
+        }
+
+        let out = engine.scrub_slice(&buf, b"[REDACTED]");
+        assert!(
+            !out.windows(tok.len()).any(|w| w == tok.as_slice()),
+            "glued fuzz trial {trial} leaked: {:?}",
+            String::from_utf8_lossy(&buf)
+        );
+
+        let expected_f = engine.scan_slice(&buf);
+        let (f_cut, out_cut) =
+            run_stream_with_policy(&engine, &buf, &[q_pos + 1, buf.len()], static_policy);
+        assert_eq!(f_cut, expected_f);
+        assert_eq!(out_cut, out);
+        if trial % 32 == 0 {
+            let (f_1b, out_1b) = run_stream_with_policy(&engine, &buf, &[1], static_policy);
+            assert_eq!(f_1b, expected_f);
+            assert_eq!(out_1b, out);
+        }
+    }
+
+    // 3b. 2,048 unterminated JSON-like fragment trials.
+    let frag_prefixes: [&[u8]; 8] = [b",", b":", b"},", b" ,", b" :", b",[", b":[", b"},["];
+    let frag_tails: [&[u8]; 6] = [b"}", b"]\n", b"\n", b"]", b",\n", b""];
+    for trial in 0..2048usize {
+        tok.clear();
+        let all_digits = (trial & 1) == 0;
+        for _ in 0..12 {
+            if all_digits {
+                tok.push(b'0' + ((next_u64() as u8) % 10));
+            } else {
+                tok.push(base62[(next_u64() as usize) % base62.len()]);
+            }
+        }
+        let (key, sep, scheme) = forms[trial % forms.len()];
+        let q = if (next_u64() & 1) == 0 { b'"' } else { b'\'' };
+        let fpre = frag_prefixes[(next_u64() as usize) % frag_prefixes.len()];
+        let ftail = frag_tails[(next_u64() as usize) % frag_tails.len()];
+
+        buf.clear();
+        buf.extend_from_slice(key.as_bytes());
+        buf.extend_from_slice(sep.as_bytes());
+        buf.extend_from_slice(scheme.as_bytes());
+        let q_pos = buf.len();
+        buf.push(q);
+        buf.extend_from_slice(fpre);
+        buf.extend_from_slice(&tok);
+        buf.extend_from_slice(ftail);
+
+        let out = engine.scrub_slice(&buf, b"[REDACTED]");
+        assert!(
+            !out.windows(tok.len()).any(|w| w == tok.as_slice()),
+            "unterminated fuzz trial {trial} leaked: {:?}",
+            String::from_utf8_lossy(&buf)
+        );
+        let expected_f = engine.scan_slice(&buf);
+        let (f_cut, out_cut) =
+            run_stream_with_policy(&engine, &buf, &[q_pos + 1, buf.len()], static_policy);
+        assert_eq!(f_cut, expected_f);
+        assert_eq!(out_cut, out);
+        if trial % 16 == 0 {
+            let (f_1b, out_1b) = run_stream_with_policy(&engine, &buf, &[1], static_policy);
+            assert_eq!(f_1b, expected_f);
+            assert_eq!(out_1b, out);
+        }
+    }
 }
 
 proptest! {
