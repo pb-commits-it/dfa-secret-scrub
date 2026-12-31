@@ -1,5 +1,7 @@
 //! Boundary predicates and SWAR 4-digit payment card candidate prefilter.
 
+use crate::custom::BoundaryMode;
+use crate::rules::RuleBoundary;
 use crate::RuleKind;
 
 #[inline]
@@ -10,6 +12,56 @@ fn is_ident(b: u8) -> bool {
 #[inline]
 fn is_b64url_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+#[inline]
+pub(crate) fn custom_left_boundary_ok(mode: BoundaryMode, prev1: Option<u8>) -> bool {
+    let Some(p1) = prev1 else {
+        return true;
+    };
+    match mode {
+        BoundaryMode::Identifier => !is_ident(p1),
+        BoundaryMode::Base64Url => !is_b64url_char(p1),
+        BoundaryMode::WhitespaceOrPunct => p1.is_ascii_whitespace() || p1.is_ascii_punctuation(),
+        BoundaryMode::None => true,
+    }
+}
+
+#[inline]
+pub(crate) fn custom_right_boundary_ok(mode: BoundaryMode, next1: Option<u8>) -> bool {
+    custom_left_boundary_ok(mode, next1)
+}
+
+#[inline]
+pub(crate) fn rule_left_boundary_ok(
+    boundary: RuleBoundary,
+    prev0: Option<u8>,
+    prev1: Option<u8>,
+) -> bool {
+    match boundary {
+        RuleBoundary::Builtin(kind) => left_boundary_ok(kind, prev0, prev1),
+        RuleBoundary::Custom(mode) => custom_left_boundary_ok(mode, prev1),
+    }
+}
+
+#[inline]
+pub(crate) fn rule_needs_second_right_byte(boundary: RuleBoundary, next1: u8) -> bool {
+    match boundary {
+        RuleBoundary::Builtin(kind) => needs_second_right_byte(kind, next1),
+        RuleBoundary::Custom(_) => false,
+    }
+}
+
+#[inline]
+pub(crate) fn rule_right_boundary_ok(
+    boundary: RuleBoundary,
+    next1: Option<u8>,
+    next2: Option<u8>,
+) -> bool {
+    match boundary {
+        RuleBoundary::Builtin(kind) => right_boundary_ok(kind, next1, next2),
+        RuleBoundary::Custom(mode) => custom_right_boundary_ok(mode, next1),
+    }
 }
 
 #[inline]
@@ -34,6 +86,7 @@ pub(crate) fn left_boundary_ok(kind: RuleKind, prev0: Option<u8>, prev1: Option<
             }
             true
         }
+        RuleKind::Custom(_) => true,
     }
 }
 
@@ -76,6 +129,7 @@ pub(crate) fn right_boundary_ok(kind: RuleKind, next1: Option<u8>, next2: Option
             }
             true
         }
+        RuleKind::Custom(_) => true,
     }
 }
 

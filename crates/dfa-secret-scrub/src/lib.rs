@@ -11,6 +11,7 @@
 
 mod boundaries;
 mod crypto;
+mod custom;
 mod decode;
 mod redact;
 mod rules;
@@ -22,6 +23,7 @@ use std::io::Write;
 use std::sync::Arc;
 
 pub use crate::crypto::ZeroizingKey;
+pub use crate::custom::{BoundaryMode, CompileError, CompileLimits, CustomRuleSpec, EngineBuilder};
 pub use crate::redact::{RedactionError, RedactionMode, RedactionPolicy};
 use crate::rules::{CandidateEval, CompiledRuleset};
 use crate::stream::ScrubPolicy;
@@ -37,6 +39,7 @@ pub const STREAM_HOLDBACK_BYTES: usize = 2 * MAX_FINDING_BYTES;
 
 /// Secret and credential rule classes supported by [`Engine`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum RuleKind {
     /// 4-byte GitHub token prefix + 36 Base62 characters verified by 6-char
     /// big-endian Base62 IEEE `CRC32`.
@@ -57,6 +60,8 @@ pub enum RuleKind {
     JwtThreeSegment,
     /// 13..=19 digit payment card number passing Luhn mod-10 and non-test IIN checks.
     PaymentCardLuhn,
+    /// User-defined non-backtracking DFA rule (`0..64`, ABI id `16 + idx`).
+    Custom(u8),
 }
 
 impl RuleKind {
@@ -71,10 +76,11 @@ impl RuleKind {
             Self::PypiMacaroonToken => "PypiMacaroonToken",
             Self::JwtThreeSegment => "JwtThreeSegment",
             Self::PaymentCardLuhn => "PaymentCardLuhn",
+            Self::Custom(_) => "CustomRule",
         }
     }
 
-    /// Compact numeric identifier (`0..=7`) for binary ABI encodings.
+    /// Compact numeric identifier (`0..=7` built-in, `16..=79` custom) for binary ABI encodings.
     pub const fn id(self) -> u8 {
         match self {
             Self::GithubCrc32Token => 0,
@@ -85,6 +91,22 @@ impl RuleKind {
             Self::PypiMacaroonToken => 5,
             Self::JwtThreeSegment => 6,
             Self::PaymentCardLuhn => 7,
+            Self::Custom(idx) => 16u8.saturating_add(idx),
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn builtin_index(self) -> Option<usize> {
+        match self {
+            Self::GithubCrc32Token => Some(0),
+            Self::NpmCrc32Token => Some(1),
+            Self::AwsAccessKeyId => Some(2),
+            Self::StripeApiKey => Some(3),
+            Self::SlackApiToken => Some(4),
+            Self::PypiMacaroonToken => Some(5),
+            Self::JwtThreeSegment => Some(6),
+            Self::PaymentCardLuhn => Some(7),
+            Self::Custom(_) => None,
         }
     }
 }
@@ -123,11 +145,32 @@ impl Default for Engine {
 }
 
 impl Engine {
-    /// Builds the default compiled ruleset covering all [`RuleKind`] variants.
-    pub fn default_ruleset() -> Self {
+    pub(crate) fn from_compiled(ruleset: CompiledRuleset) -> Self {
         Self {
-            inner: Arc::new(CompiledRuleset::build_default()),
+            inner: Arc::new(ruleset),
         }
+    }
+
+    /// Creates an [`EngineBuilder`] initialized with all built-in rules enabled.
+    pub fn builder() -> EngineBuilder {
+        EngineBuilder::with_defaults()
+    }
+
+    /// Builds the default compiled ruleset covering all built-in [`RuleKind`] variants.
+    pub fn default_ruleset() -> Self {
+        Self::from_compiled(CompiledRuleset::build_default())
+    }
+
+    /// Resolves the canonical display name for `kind`, returning the user-defined
+    /// rule name for [`RuleKind::Custom`] entries compiled into this engine.
+    pub fn rule_name(&self, kind: RuleKind) -> &str {
+        self.inner.rule_name(kind)
+    }
+
+    /// Returns total compiled dense DFA memory consumption in bytes across all
+    /// rules enabled in this engine.
+    pub fn dfa_memory_bytes(&self) -> usize {
+        self.inner.total_dfa_bytes
     }
 
     /// Scans `input` in linear `O(n)` time and returns non-overlapping findings
@@ -230,8 +273,11 @@ impl Engine {
             {
                 CandidateEval::Match { end, .. } => {
                     out.extend_from_slice(&input[emitted..hit.pos]);
-                    let _ =
-                        policy.write_replacement(hit.kind.as_str(), &input[hit.pos..end], &mut out);
+                    let _ = policy.write_replacement(
+                        self.inner.rule_name(hit.kind),
+                        &input[hit.pos..end],
+                        &mut out,
+                    );
                     emitted = end;
                     pos = end;
                 }

@@ -36,6 +36,31 @@ Log pipelines, Server-Sent Events (SSE) proxies, and CI output collectors face t
 | `PypiMacaroonToken` | `pypi-Ag[E-L]` + URL-safe Base64 (`<= 512` B) | Binary V2 macaroon framing (`0x02`, location/id, caveats, 32-byte `0x06` sig) | `true` |
 | `JwtThreeSegment` | `eyJ` + 3 URL-safe Base64 segments (`<= 1024` B) | Canonical Base64url + bounded `O(k)` JSON object parser requiring string `"alg"` | `true` |
 | `PaymentCardLuhn` | `13..=19` digits (contiguous or `4-4-4-4` / `4-6-5`, `<= 23` B) | Single-pass Luhn mod-10 + network IIN/length + non-test IIN filter + 2-byte boundary guard | `true` |
+| `Custom(u8)` | User-defined anchored dense DFA (`3..=32` B literal triggers, `<= 1024` B) | Look-around-free HIR compiled directly to minimized dense DFA with bounded NFA/DFA caps | `false` |
+
+> **Pre-1.0 API Evolution (`0.1` -> `0.2`):** `RuleKind` is marked `#[non_exhaustive]` and adds `RuleKind::Custom(u8)` (binary ABI id `16 + idx`) so custom rules can be resolved via `Engine::rule_name(kind)` without breaking existing `0..=7` built-in ABI IDs.
+
+### Custom User-Defined DFA Rules (`EngineBuilder`)
+
+Use `Engine::builder()` (or `EngineBuilder::empty()`) with `CustomRuleSpec` or `add_custom_rules_json(&[u8])` (accepting either a JSON array or `{"rules": [...]}` up to `64 KiB`) to compile additional non-backtracking dense DFAs with strict fail-closed anti-DoS `CompileLimits`:
+
+- **Anti-DoS resource caps:** Default limits bound each custom rule to `<= 512` B pattern length, `<= 16` syntax AST nesting depth, `<= 256 KiB` Thompson NFA, `<= 512 KiB` dense DFA, and `<= 4 MiB` cumulative DFA memory (`Engine::dfa_memory_bytes()`). Look-around assertions (`^`, `$`, `\b`) and patterns matching strictly inside their own trigger prefix are rejected at build time.
+- **Sound digit & trigger disjointness:** Every trigger (`3..=32` printable ASCII bytes) must neither be all ASCII digits nor contain 4 consecutive ASCII digits (preserving zero shadowing and exact slice/stream parity with the 4-digit SWAR card prefilter while permitting versioned prefixes like `corp_v2_` or `acme_v123_`). No proper prefix of any trigger may contain another trigger.
+- **Overlapping-scan amplification bound:** Custom rules with `BoundaryMode::None`, self-boundary prefixes, or compiled DFA states that can consume a valid left-boundary byte and remain live across a trigger prefix are capped at `max_none_boundary_len` (default `64` B, hard ceiling `128` B), bounding worst-case linear amplification across all boundary modes.
+
+```rust
+use dfa_secret_scrub::{BoundaryMode, CustomRuleSpec, Engine};
+
+let engine = Engine::builder()
+    .add_custom_rule(CustomRuleSpec {
+        name: "AcmeServiceToken".to_string(),
+        prefixes: vec![b"acme_tok_".to_vec()],
+        pattern: r"acme_tok_[A-Za-z0-9]{24,48}".to_string(),
+        max_len: 64,
+        boundary: BoundaryMode::Identifier,
+    })?
+    .build()?;
+```
 
 ## Usage
 

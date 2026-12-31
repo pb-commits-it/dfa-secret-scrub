@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use crate::crypto::zeroize_bytes;
 use crate::redact::RedactionPolicy;
-use crate::rules::{CandidateEval, CompiledRuleset, PendingCandidate, MAX_PREFIX_LEN};
+use crate::rules::{CandidateEval, CompiledRuleset, PendingCandidate};
 use crate::{Finding, STREAM_HOLDBACK_BYTES};
 
 /// Deterministic work, redaction, and memory-bound counters collected during
@@ -41,7 +41,12 @@ fn advance_prev2(prev2: [Option<u8>; 2], window: &[u8], consumed: usize) -> [Opt
 trait StreamSink {
     type Error;
     fn on_plain(&mut self, bytes: &[u8]) -> Result<(), Self::Error>;
-    fn on_finding(&mut self, finding: Finding, matched: &[u8]) -> Result<(), Self::Error>;
+    fn on_finding(
+        &mut self,
+        finding: Finding,
+        rule_name: &str,
+        matched: &[u8],
+    ) -> Result<(), Self::Error>;
 }
 
 /// Resolves all provably decided bytes in `window`, invoking `sink.on_plain` for safe
@@ -74,7 +79,7 @@ fn process_window<S: StreamSink>(
                     byte_range: base_offset..(base_offset + end as u64),
                     checksum_verified,
                 };
-                sink.on_finding(finding, &window[..end])?;
+                sink.on_finding(finding, rules.rule_name(kind), &window[..end])?;
                 metrics.findings_count += 1;
                 metrics.bytes_redacted += end as u64;
                 emitted = end;
@@ -106,7 +111,10 @@ fn process_window<S: StreamSink>(
             let flush_to = if is_eof {
                 window.len()
             } else {
-                window.len().saturating_sub(MAX_PREFIX_LEN - 1).max(pos)
+                window
+                    .len()
+                    .saturating_sub(rules.max_prefix_len - 1)
+                    .max(pos)
             };
             if flush_to > emitted {
                 if let Err(err) = sink.on_plain(&window[emitted..flush_to]) {
@@ -135,7 +143,9 @@ fn process_window<S: StreamSink>(
                     byte_range: (base_offset + cand as u64)..(base_offset + end as u64),
                     checksum_verified,
                 };
-                if let Err(err) = sink.on_finding(finding, &window[cand..end]) {
+                if let Err(err) =
+                    sink.on_finding(finding, rules.rule_name(hit.kind), &window[cand..end])
+                {
                     break Err(err);
                 }
                 metrics.findings_count += 1;
@@ -290,7 +300,12 @@ impl StreamSink for FindingsSink<'_> {
     }
 
     #[inline]
-    fn on_finding(&mut self, finding: Finding, _matched: &[u8]) -> Result<(), Self::Error> {
+    fn on_finding(
+        &mut self,
+        finding: Finding,
+        _rule_name: &str,
+        _matched: &[u8],
+    ) -> Result<(), Self::Error> {
         self.0.push(finding);
         Ok(())
     }
@@ -317,12 +332,12 @@ impl<W: Write> StreamSink for ScrubSink<'_, '_, W> {
     }
 
     #[inline]
-    fn on_finding(&mut self, finding: Finding, matched: &[u8]) -> io::Result<()> {
+    fn on_finding(&mut self, finding: Finding, rule_name: &str, matched: &[u8]) -> io::Result<()> {
         match self.policy {
             ScrubPolicy::BorrowedMask(mask) => self.out.write_all(mask)?,
             ScrubPolicy::OwnedMask(mask) => self.out.write_all(mask)?,
             ScrubPolicy::Policy(policy) => {
-                policy.write_replacement(finding.rule.as_str(), matched, self.out)?;
+                policy.write_replacement(rule_name, matched, self.out)?;
             }
         }
         self.findings.push(finding);

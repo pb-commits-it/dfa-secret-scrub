@@ -3,7 +3,7 @@
 //! 32 KiB -> 512 KiB linear scaling ladder.
 
 use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
-use dfa_secret_scrub::Engine;
+use dfa_secret_scrub::{BoundaryMode, CustomRuleSpec, Engine};
 
 const B64U: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
@@ -92,12 +92,24 @@ fn build_card_nearmiss(size: usize) -> Vec<u8> {
 
 fn bench_redos(c: &mut Criterion) {
     let engine = Engine::default_ruleset();
+    let custom_engine = Engine::builder()
+        .add_custom_rule(CustomRuleSpec {
+            name: "AcmeNearMiss".to_string(),
+            prefixes: vec![b"acme_tok_".to_vec()],
+            pattern: r"acme_tok_[A-Za-z0-9]{24,48}".to_string(),
+            max_len: 64,
+            boundary: BoundaryMode::Identifier,
+        })
+        .expect("custom")
+        .build()
+        .expect("custom build");
     const SIZE_128K: usize = 128 * 1024;
 
     let jwt_128k = build_jwt_nearmiss(SIZE_128K);
     let prefix_128k = build_prefix_quote_storm(SIZE_128K);
     let card_128k = build_card_nearmiss(SIZE_128K);
     let twos_128k = vec![b'2'; SIZE_128K];
+    let custom_nearmiss_128k = repeat_to(b"\"acme_tok_short1234\" ", SIZE_128K);
 
     let mut group = c.benchmark_group("redos_adversarial_128kib");
     group.throughput(Throughput::Bytes(SIZE_128K as u64));
@@ -113,6 +125,9 @@ fn bench_redos(c: &mut Criterion) {
     });
     group.bench_function("card_luhn_nearmiss_128k", |b| {
         b.iter(|| black_box(engine.scan_slice(black_box(&card_128k))));
+    });
+    group.bench_function("custom_rule_nearmiss_128k", |b| {
+        b.iter(|| black_box(custom_engine.scan_slice(black_box(&custom_nearmiss_128k))));
     });
     group.finish();
 

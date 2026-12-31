@@ -12,12 +12,15 @@ use regex_automata::util::syntax;
 use regex_automata::{Anchored, MatchKind};
 
 use crate::boundaries::{
-    find_card_candidate, left_boundary_ok, needs_second_right_byte, right_boundary_ok,
+    find_card_candidate, rule_left_boundary_ok, rule_needs_second_right_byte,
+    rule_right_boundary_ok,
 };
+use crate::custom::{BoundaryMode, CompileError};
 use crate::validators::validate_candidate;
 use crate::{RuleKind, MAX_FINDING_BYTES};
 
-/// Longest prefilter prefix across all rules (`sk_live_` / `rk_live_` = 8 bytes).
+/// Longest built-in prefilter prefix (`sk_live_` / `rk_live_` = 8 bytes).
+#[cfg(test)]
 pub(crate) const MAX_PREFIX_LEN: usize = 8;
 
 /// Maximum lookahead from a candidate start (`MAX_FINDING_BYTES` + 2 right-boundary bytes).
@@ -47,10 +50,54 @@ pub(crate) const AC_PREFIXES: &[(&[u8], RuleKind)] = &[
     (b"eyJ", RuleKind::JwtThreeSegment),
 ];
 
+const BUILTIN_SPECS: [(RuleKind, usize, &str); 8] = [
+    (RuleKind::GithubCrc32Token, 40, r"gh[pousr]_[A-Za-z0-9]{36}"),
+    (RuleKind::NpmCrc32Token, 40, r"npm_[A-Za-z0-9]{36}"),
+    (
+        RuleKind::AwsAccessKeyId,
+        20,
+        r"A(?:KIA|SIA|IDA|ROA|IPA|NPA|NVA|GPA)[A-Z2-7]{16}",
+    ),
+    (RuleKind::StripeApiKey, 256, r"[sr]k_live_[A-Za-z0-9]{24,}"),
+    (
+        RuleKind::SlackApiToken,
+        128,
+        r"xox[bpars]-[0-9]{1,16}(?:-[0-9]{1,16}){1,3}-[A-Za-z0-9]{16,}",
+    ),
+    (
+        RuleKind::PypiMacaroonToken,
+        512,
+        r"pypi-Ag[E-L][A-Za-z0-9_-]{37,}={0,2}",
+    ),
+    (
+        RuleKind::JwtThreeSegment,
+        MAX_FINDING_BYTES,
+        r"eyJ[A-Za-z0-9_-]{7,}\.[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]{16,}",
+    ),
+    (
+        RuleKind::PaymentCardLuhn,
+        23,
+        r"[2-6][0-9]{12,18}|[2-6][0-9]{3}-[0-9]{4}-[0-9]{4}-[0-9]{4}(?:-[0-9]{3})?|[2-6][0-9]{3} [0-9]{4} [0-9]{4} [0-9]{4}(?: [0-9]{3})?|[2-6][0-9]{3}-[0-9]{6}-[0-9]{4,5}|[2-6][0-9]{3} [0-9]{6} [0-9]{4,5}",
+    ),
+];
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum RuleBoundary {
+    Builtin(RuleKind),
+    Custom(BoundaryMode),
+}
+
 pub(crate) struct CompiledRule {
     pub(crate) max_len: usize,
     pub(crate) dfa: DFA<Vec<u32>>,
     pub(crate) start: StateID,
+    pub(crate) boundary: RuleBoundary,
+}
+
+pub(crate) struct CompiledCustomRule {
+    pub(crate) name: String,
+    pub(crate) rule: CompiledRule,
+    pub(crate) prefix_states: Vec<(Vec<u8>, StateID)>,
 }
 
 pub(crate) struct AcPatternMeta {
@@ -60,10 +107,16 @@ pub(crate) struct AcPatternMeta {
 }
 
 pub(crate) struct CompiledRuleset {
-    pub(crate) ac: AhoCorasick,
+    pub(crate) ac: Option<AhoCorasick>,
     pub(crate) ac_meta: Vec<AcPatternMeta>,
+    pub(crate) card_enabled: bool,
     pub(crate) card_post4_state: StateID,
-    pub(crate) rules: [CompiledRule; 8],
+    pub(crate) rules: Vec<CompiledRule>,
+    pub(crate) builtin_rule_idx: [Option<usize>; 8],
+    pub(crate) custom_rule_base: usize,
+    pub(crate) custom_names: Vec<String>,
+    pub(crate) max_prefix_len: usize,
+    pub(crate) total_dfa_bytes: usize,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -131,53 +184,39 @@ impl<'a, 'b> WindowScanner<'a, 'b> {
         let ac_hit = match self.next_ac {
             Some(cached) => cached,
             None => {
-                let hit = self
-                    .rules
-                    .ac
-                    .find(AcInput::new(self.window).span(start..self.window.len()))
-                    .map(|m| {
-                        let meta = &self.rules.ac_meta[m.pattern().as_usize()];
-                        CandidateHit {
-                            pos: m.start(),
-                            kind: meta.kind,
-                            start_state: meta.post_prefix_state,
-                            prefed: meta.prefix_len,
-                        }
-                    });
+                let hit = self.rules.ac.as_ref().and_then(|ac| {
+                    ac.find(AcInput::new(self.window).span(start..self.window.len()))
+                        .map(|m| {
+                            let meta = &self.rules.ac_meta[m.pattern().as_usize()];
+                            CandidateHit {
+                                pos: m.start(),
+                                kind: meta.kind,
+                                start_state: meta.post_prefix_state,
+                                prefed: meta.prefix_len,
+                            }
+                        })
+                });
                 self.next_ac = Some(hit);
                 hit
             }
         };
-        let card_limit = ac_hit.map_or(self.window.len(), |h| h.pos);
-        if let Some(card_pos) = find_card_candidate(self.window, start, card_limit, self.prev2) {
-            self.prefilter_hits += 1;
-            return Some(CandidateHit {
-                pos: card_pos,
-                kind: RuleKind::PaymentCardLuhn,
-                start_state: self.rules.card_post4_state,
-                prefed: 4,
-            });
+        if self.rules.card_enabled {
+            let card_limit = ac_hit.map_or(self.window.len(), |h| h.pos);
+            if let Some(card_pos) = find_card_candidate(self.window, start, card_limit, self.prev2)
+            {
+                self.prefilter_hits += 1;
+                return Some(CandidateHit {
+                    pos: card_pos,
+                    kind: RuleKind::PaymentCardLuhn,
+                    start_state: self.rules.card_post4_state,
+                    prefed: 4,
+                });
+            }
         }
         if ac_hit.is_some() {
             self.prefilter_hits += 1;
         }
         ac_hit
-    }
-}
-
-impl RuleKind {
-    #[inline]
-    pub(crate) const fn index(self) -> usize {
-        match self {
-            Self::GithubCrc32Token => 0,
-            Self::NpmCrc32Token => 1,
-            Self::AwsAccessKeyId => 2,
-            Self::StripeApiKey => 3,
-            Self::SlackApiToken => 4,
-            Self::PypiMacaroonToken => 5,
-            Self::JwtThreeSegment => 6,
-            Self::PaymentCardLuhn => 7,
-        }
     }
 }
 
@@ -200,75 +239,175 @@ fn build_anchored_dfa(pattern: &str) -> (DFA<Vec<u32>>, StateID) {
     (dfa, start)
 }
 
-fn compile_rule(max_len: usize, pattern: &str) -> CompiledRule {
+fn compile_builtin_rule(kind: RuleKind, max_len: usize, pattern: &str) -> CompiledRule {
     debug_assert!(max_len <= MAX_FINDING_BYTES);
     let (dfa, start) = build_anchored_dfa(pattern);
     CompiledRule {
         max_len,
         dfa,
         start,
+        boundary: RuleBoundary::Builtin(kind),
     }
 }
 
 impl CompiledRuleset {
     pub(crate) fn build_default() -> Self {
-        let patterns: Vec<&[u8]> = AC_PREFIXES.iter().map(|(p, _)| *p).collect();
-        let ac = AhoCorasickBuilder::new()
-            .kind(Some(AhoCorasickKind::DFA))
-            .match_kind(AcMatchKind::LeftmostFirst)
-            .prefilter(true)
-            .build(&patterns)
-            .expect("static Aho-Corasick prefilter must compile");
+        Self::build_from_parts([true; 8], Vec::new(), usize::MAX)
+            .expect("default ruleset must always compile")
+    }
 
-        let rules = [
-            compile_rule(40, r"gh[pousr]_[A-Za-z0-9]{36}"),
-            compile_rule(40, r"npm_[A-Za-z0-9]{36}"),
-            compile_rule(20, r"A(?:KIA|SIA|IDA|ROA|IPA|NPA|NVA|GPA)[A-Z2-7]{16}"),
-            compile_rule(256, r"[sr]k_live_[A-Za-z0-9]{24,}"),
-            compile_rule(
-                128,
-                r"xox[bpars]-[0-9]{1,16}(?:-[0-9]{1,16}){1,3}-[A-Za-z0-9]{16,}",
-            ),
-            compile_rule(512, r"pypi-Ag[E-L][A-Za-z0-9_-]{37,}={0,2}"),
-            compile_rule(
-                MAX_FINDING_BYTES,
-                r"eyJ[A-Za-z0-9_-]{7,}\.[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]{16,}",
-            ),
-            compile_rule(
-                23,
-                r"[2-6][0-9]{12,18}|[2-6][0-9]{3}-[0-9]{4}-[0-9]{4}-[0-9]{4}(?:-[0-9]{3})?|[2-6][0-9]{3} [0-9]{4} [0-9]{4} [0-9]{4}(?: [0-9]{3})?|[2-6][0-9]{3}-[0-9]{6}-[0-9]{4,5}|[2-6][0-9]{3} [0-9]{6} [0-9]{4,5}",
-            ),
-        ];
+    pub(crate) fn build_from_parts(
+        builtins_enabled: [bool; 8],
+        compiled_customs: Vec<CompiledCustomRule>,
+        max_total_dfa_bytes: usize,
+    ) -> Result<Self, CompileError> {
+        let mut rules: Vec<CompiledRule> = Vec::with_capacity(8 + compiled_customs.len());
+        let mut builtin_rule_idx = [None; 8];
+        let mut total_dfa_bytes = 0usize;
 
-        let ac_meta = AC_PREFIXES
-            .iter()
-            .map(|&(prefix, kind)| {
-                let rule = &rules[kind.index()];
-                let mut state = rule.start;
-                for &b in prefix {
-                    state = rule.dfa.next_state(state, b);
-                    debug_assert!(!rule.dfa.is_special_state(state));
+        for (slot, &(kind, max_len, pattern)) in BUILTIN_SPECS.iter().enumerate() {
+            if builtins_enabled[slot] {
+                let rule = compile_builtin_rule(kind, max_len, pattern);
+                total_dfa_bytes = total_dfa_bytes.saturating_add(rule.dfa.memory_usage());
+                if total_dfa_bytes > max_total_dfa_bytes {
+                    return Err(CompileError::TotalDfaBudgetExceeded {
+                        total: total_dfa_bytes,
+                        max: max_total_dfa_bytes,
+                    });
                 }
-                AcPatternMeta {
-                    kind,
-                    prefix_len: prefix.len(),
-                    post_prefix_state: state,
-                }
-            })
-            .collect();
-
-        let card_rule = &rules[RuleKind::PaymentCardLuhn.index()];
-        let mut card_post4_state = card_rule.start;
-        for &b in b"4000" {
-            card_post4_state = card_rule.dfa.next_state(card_post4_state, b);
-            debug_assert!(!card_rule.dfa.is_special_state(card_post4_state));
+                builtin_rule_idx[slot] = Some(rules.len());
+                rules.push(rule);
+            }
         }
 
-        Self {
+        let mut patterns: Vec<Vec<u8>> = Vec::new();
+        let mut ac_meta: Vec<AcPatternMeta> = Vec::new();
+        let mut max_prefix_len = 1usize;
+
+        for &(prefix, kind) in AC_PREFIXES {
+            if let Some(slot) = kind.builtin_index() {
+                if let Some(rule_idx) = builtin_rule_idx[slot] {
+                    let rule = &rules[rule_idx];
+                    let mut state = rule.start;
+                    for &b in prefix {
+                        state = rule.dfa.next_state(state, b);
+                        debug_assert!(
+                            !rule.dfa.is_dead_state(state)
+                                && !rule.dfa.is_quit_state(state)
+                                && !rule.dfa.is_match_state(state)
+                        );
+                    }
+                    max_prefix_len = max_prefix_len.max(prefix.len());
+                    patterns.push(prefix.to_vec());
+                    ac_meta.push(AcPatternMeta {
+                        kind,
+                        prefix_len: prefix.len(),
+                        post_prefix_state: state,
+                    });
+                }
+            }
+        }
+
+        let custom_rule_base = rules.len();
+        let mut custom_names = Vec::with_capacity(compiled_customs.len());
+
+        for (
+            custom_idx,
+            CompiledCustomRule {
+                name,
+                rule,
+                prefix_states,
+            },
+        ) in compiled_customs.into_iter().enumerate()
+        {
+            total_dfa_bytes = total_dfa_bytes.saturating_add(rule.dfa.memory_usage());
+            if total_dfa_bytes > max_total_dfa_bytes {
+                return Err(CompileError::TotalDfaBudgetExceeded {
+                    total: total_dfa_bytes,
+                    max: max_total_dfa_bytes,
+                });
+            }
+            let kind = RuleKind::Custom(custom_idx as u8);
+            for (prefix, post_state) in prefix_states {
+                max_prefix_len = max_prefix_len.max(prefix.len());
+                ac_meta.push(AcPatternMeta {
+                    kind,
+                    prefix_len: prefix.len(),
+                    post_prefix_state: post_state,
+                });
+                patterns.push(prefix);
+            }
+            custom_names.push(name);
+            rules.push(rule);
+        }
+
+        let ac = if patterns.is_empty() {
+            None
+        } else {
+            Some(
+                AhoCorasickBuilder::new()
+                    .kind(Some(AhoCorasickKind::DFA))
+                    .match_kind(AcMatchKind::LeftmostFirst)
+                    .prefilter(true)
+                    .build(&patterns)
+                    .expect("validated Aho-Corasick prefilter must compile"),
+            )
+        };
+
+        let card_enabled = builtin_rule_idx[7].is_some();
+        let card_post4_state = if let Some(card_idx) = builtin_rule_idx[7] {
+            max_prefix_len = max_prefix_len.max(4);
+            let card_rule = &rules[card_idx];
+            let mut st = card_rule.start;
+            for &b in b"4000" {
+                st = card_rule.dfa.next_state(st, b);
+                debug_assert!(
+                    !card_rule.dfa.is_dead_state(st)
+                        && !card_rule.dfa.is_quit_state(st)
+                        && !card_rule.dfa.is_match_state(st)
+                );
+            }
+            st
+        } else {
+            StateID::ZERO
+        };
+
+        Ok(Self {
             ac,
             ac_meta,
+            card_enabled,
             card_post4_state,
             rules,
+            builtin_rule_idx,
+            custom_rule_base,
+            custom_names,
+            max_prefix_len,
+            total_dfa_bytes,
+        })
+    }
+
+    #[inline]
+    pub(crate) fn rule_for(&self, kind: RuleKind) -> &CompiledRule {
+        match kind.builtin_index() {
+            Some(slot) => {
+                let idx = self.builtin_rule_idx[slot].expect("enabled builtin rule");
+                &self.rules[idx]
+            }
+            None => match kind {
+                RuleKind::Custom(c) => &self.rules[self.custom_rule_base + usize::from(c)],
+                _ => unreachable!("handled by builtin_index"),
+            },
+        }
+    }
+
+    #[inline]
+    pub(crate) fn rule_name(&self, kind: RuleKind) -> &str {
+        match kind {
+            RuleKind::Custom(idx) => self
+                .custom_names
+                .get(usize::from(idx))
+                .map_or("CustomRule", String::as_str),
+            other => other.as_str(),
         }
     }
 
@@ -308,7 +447,8 @@ impl CompiledRuleset {
             } else {
                 prev2[0]
             };
-            if !left_boundary_ok(kind, prev0, prev1) {
+            let rule = self.rule_for(kind);
+            if !rule_left_boundary_ok(rule.boundary, prev0, prev1) {
                 return CandidateEval::NoMatch;
             }
         }
@@ -334,7 +474,7 @@ impl CompiledRuleset {
         dfa_transitions: &mut u64,
     ) -> CandidateEval {
         let kind = pending.kind;
-        let rule = &self.rules[kind.index()];
+        let rule = self.rule_for(kind);
         let limit = window.len().min(cand + rule.max_len + 1);
         let slice = &window[cand..limit];
 
@@ -386,12 +526,12 @@ impl CompiledRuleset {
             let Some(n1) = next1 else {
                 return CandidateEval::NeedMoreBytes(pending);
             };
-            if needs_second_right_byte(kind, n1) && next2.is_none() {
+            if rule_needs_second_right_byte(rule.boundary, n1) && next2.is_none() {
                 return CandidateEval::NeedMoreBytes(pending);
             }
         }
 
-        if !right_boundary_ok(kind, next1, next2) {
+        if !rule_right_boundary_ok(rule.boundary, next1, next2) {
             return CandidateEval::NoMatch;
         }
 

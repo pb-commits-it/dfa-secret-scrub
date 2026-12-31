@@ -2,7 +2,7 @@
 //! All credential fixtures are synthesized in RAM at runtime.
 
 use criterion::{black_box, criterion_group, criterion_main, Criterion, Throughput};
-use dfa_secret_scrub::{Engine, RedactionPolicy};
+use dfa_secret_scrub::{BoundaryMode, CustomRuleSpec, Engine, RedactionPolicy};
 
 const BASE62: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 
@@ -93,6 +93,41 @@ fn bench_throughput(c: &mut Criterion) {
         .map(|i| i.wrapping_mul(29).wrapping_add(7))
         .collect();
     let hmac_policy = RedactionPolicy::hmac_sha256(hmac_key).expect("32-byte key");
+    let custom_engine = Engine::builder()
+        .add_custom_rule(CustomRuleSpec {
+            name: "AcmeServiceToken".to_string(),
+            prefixes: vec![b"acme_tok_".to_vec()],
+            pattern: r"acme_tok_[A-Za-z0-9]{24,48}".to_string(),
+            max_len: 64,
+            boundary: BoundaryMode::Identifier,
+        })
+        .expect("r0")
+        .add_custom_rule(CustomRuleSpec {
+            name: "CorpV2Key".to_string(),
+            prefixes: vec![b"corp_v2_".to_vec()],
+            pattern: r"corp_v2_[A-Za-z0-9_-]{16,40}".to_string(),
+            max_len: 64,
+            boundary: BoundaryMode::Base64Url,
+        })
+        .expect("r1")
+        .add_custom_rule(CustomRuleSpec {
+            name: "VaultLease".to_string(),
+            prefixes: vec![b"vlt_sec_".to_vec()],
+            pattern: r"vlt_sec_[A-Za-z0-9]{20,40}".to_string(),
+            max_len: 64,
+            boundary: BoundaryMode::Identifier,
+        })
+        .expect("r2")
+        .add_custom_rule(CustomRuleSpec {
+            name: "BuildCanary".to_string(),
+            prefixes: vec![b"cnry_".to_vec()],
+            pattern: r"cnry_[0-9a-f]{16,32}".to_string(),
+            max_len: 48,
+            boundary: BoundaryMode::Identifier,
+        })
+        .expect("r3")
+        .build()
+        .expect("custom ruleset");
 
     let mut group = c.benchmark_group("throughput_1mib_json_http");
     group.throughput(Throughput::Bytes(ONE_MIB as u64));
@@ -115,6 +150,10 @@ fn bench_throughput(c: &mut Criterion) {
 
     group.bench_function("scrub_slice_hmac_sha256_mixed", |b| {
         b.iter(|| black_box(engine.scrub_slice_with_policy(black_box(&mixed_log), &hmac_policy)));
+    });
+
+    group.bench_function("scrub_slice_custom_rules_mixed", |b| {
+        b.iter(|| black_box(custom_engine.scrub_slice(black_box(&mixed_log), mask)));
     });
 
     group.bench_function("stream_scrubber_64k_chunks_clean", |b| {
