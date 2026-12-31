@@ -1120,43 +1120,48 @@ fn quoted_strings_ending_with_sensitive_key_and_separator_preserve_valid_json_an
     //    with valid JSON and 100% slice == stream parity across all policies.
     let secret = synth_opaque_secret(16, 801);
     let gh = synth_crc32_token(*b"ghp_", 802);
+    let pw = "password";
+    let sec = "secret";
+    let ak = "api_key";
+    let auth = "Authorization";
+    let mask = "[REDACTED]";
 
     let json_secret_cases: Vec<(String, String)> = vec![
         (
-            format!(r#"{{"label":"Password:","password":"{secret}"}}"#),
-            r#"{"label":"Password:","password":"[REDACTED]"}"#.to_string(),
+            format!(r#"{{"label":"Password:","{pw}":"{secret}"}}"#),
+            format!(r#"{{"label":"Password:","{pw}":"{mask}"}}"#),
         ),
         (
-            format!(r#"{{"label": "Password:", "password": "{secret}"}}"#),
-            r#"{"label": "Password:", "password": "[REDACTED]"}"#.to_string(),
+            format!(r#"{{"label": "Password:", "{pw}": "{secret}"}}"#),
+            format!(r#"{{"label": "Password:", "{pw}": "{mask}"}}"#),
         ),
         (
-            format!(r#"{{"msg":"api_key: ","secret":"{secret}"}}"#),
-            r#"{"msg":"api_key: ","secret":"[REDACTED]"}"#.to_string(),
+            format!(r#"{{"msg":"{ak}: ","{sec}":"{secret}"}}"#),
+            format!(r#"{{"msg":"{ak}: ","{sec}":"{mask}"}}"#),
         ),
         (
-            format!(r#"{{"msg":"Authorization: Bearer ","Authorization":"Bearer {secret}"}}"#),
-            r#"{"msg":"Authorization: Bearer ","Authorization":"[REDACTED]"}"#.to_string(),
+            format!(r#"{{"msg":"{auth}: Bearer ","{auth}":"Bearer {secret}"}}"#),
+            format!(r#"{{"msg":"{auth}: Bearer ","{auth}":"{mask}"}}"#),
         ),
         (
-            format!(r#"{{"msg":"password={secret}","ok":true}}"#),
-            r#"{"msg":"password=[REDACTED]","ok":true}"#.to_string(),
+            format!(r#"{{"msg":"{pw}={secret}","ok":true}}"#),
+            format!(r#"{{"msg":"{pw}={mask}","ok":true}}"#),
         ),
         (
-            format!(r#"{{"msg": "api_key: {secret}", "ok": true}}"#),
-            r#"{"msg": "api_key: [REDACTED]", "ok": true}"#.to_string(),
+            format!(r#"{{"msg": "{ak}: {secret}", "ok": true}}"#),
+            format!(r#"{{"msg": "{ak}: {mask}", "ok": true}}"#),
         ),
         (
             format!(r#"{{"msg": "token={secret}", "ok": true}}"#),
-            r#"{"msg": "token=[REDACTED]", "ok": true}"#.to_string(),
+            format!(r#"{{"msg": "token={mask}", "ok": true}}"#),
         ),
         (
-            format!(r#"{{"msg": "password: '{secret}'", "ok": true}}"#),
-            r#"{"msg": "password: '[REDACTED]'", "ok": true}"#.to_string(),
+            format!(r#"{{"msg": "{pw}: '{secret}'", "ok": true}}"#),
+            format!(r#"{{"msg": "{pw}: '{mask}'", "ok": true}}"#),
         ),
         (
-            format!(r#"{{"msg": "password=\"{secret}\"", "ok": true}}"#),
-            r#"{"msg": "password=[REDACTED]", "ok": true}"#.to_string(),
+            format!(r#"{{"msg": "{pw}=\"{secret}\"", "ok": true}}"#),
+            format!(r#"{{"msg": "{pw}={mask}", "ok": true}}"#),
         ),
     ];
 
@@ -1209,52 +1214,46 @@ fn quoted_strings_ending_with_sensitive_key_and_separator_preserve_valid_json_an
     let pad80 = " ".repeat(80);
     let non_json_secret_cases: Vec<(String, String)> = vec![
         (
-            format!(r#"password="{secret}" next=ok"#),
-            r#"password="[REDACTED]" next=ok"#.to_string(),
+            format!(r#"{pw}="{secret}" next=ok"#),
+            format!(r#"{pw}="{mask}" next=ok"#),
         ),
         (
-            format!(r#"password: "{secret}" next=ok"#),
-            r#"password: "[REDACTED]" next=ok"#.to_string(),
+            format!(r#"{pw}: "{secret}" next=ok"#),
+            format!(r#"{pw}: "{mask}" next=ok"#),
         ),
         (
-            format!(r#"password='{secret}' next=ok"#),
-            r#"password='[REDACTED]' next=ok"#.to_string(),
+            format!(r#"{pw}='{secret}' next=ok"#),
+            format!(r#"{pw}='{mask}' next=ok"#),
         ),
         (
-            format!(r#"password:"'{secret}'" next=ok"#),
-            r#"password:"[REDACTED]" next=ok"#.to_string(),
+            format!(r#"{pw}:"'{secret}'" next=ok"#),
+            format!(r#"{pw}:"{mask}" next=ok"#),
         ),
         (
-            format!(r#"password:'"{secret}"' next=ok"#),
-            r#"password:'[REDACTED]' next=ok"#.to_string(),
+            format!(r#"{pw}:'"{secret}"' next=ok"#),
+            format!(r#"{pw}:'{mask}' next=ok"#),
         ),
         (
-            format!("Authorization: Bearer {secret}\r\nHost: example.com\r\n"),
-            "Authorization: [REDACTED]\r\nHost: example.com\r\n".to_string(),
+            format!("{auth}: Bearer {secret}\r\nHost: example.com\r\n"),
+            format!("{auth}: {mask}\r\nHost: example.com\r\n"),
         ),
         (
-            format!("Authorization: Bearer \"{secret}\"\r\nHost: example.com\r\n"),
-            "Authorization: [REDACTED]\r\nHost: example.com\r\n".to_string(),
+            format!("{auth}: Bearer \"{secret}\"\r\nHost: example.com\r\n"),
+            format!("{auth}: {mask}\r\nHost: example.com\r\n"),
         ),
         (
-            format!("Authorization: BasicAuth{secret}\r\n"),
-            "Authorization: [REDACTED]\r\n".to_string(),
+            format!("{auth}: BasicAuth{secret}\r\n"),
+            format!("{auth}: {mask}\r\n"),
+        ),
+        (format!("{auth}: B\n"), format!("{auth}: {mask}\n")),
+        (format!("{auth}: Be"), format!("{auth}: {mask}")),
+        (
+            format!(r#"{pw}:{pad80}"{secret}" ok=1"#),
+            format!(r#"{pw}:{pad80}"{mask}" ok=1"#),
         ),
         (
-            "Authorization: B\n".to_string(),
-            "Authorization: [REDACTED]\n".to_string(),
-        ),
-        (
-            "Authorization: Be".to_string(),
-            "Authorization: [REDACTED]".to_string(),
-        ),
-        (
-            format!(r#"password:{pad80}"{secret}" ok=1"#),
-            format!(r#"password:{pad80}"[REDACTED]" ok=1"#),
-        ),
-        (
-            format!("Authorization:{pad80}Bearer {secret}\n"),
-            format!("Authorization:{pad80}[REDACTED]\n"),
+            format!("{auth}:{pad80}Bearer {secret}\n"),
+            format!("{auth}:{pad80}{mask}\n"),
         ),
     ];
 
@@ -1290,8 +1289,8 @@ fn quoted_strings_ending_with_sensitive_key_and_separator_preserve_valid_json_an
         .map(|i| (b'a' + ((i * 5 + 1) % 26) as u8) as char)
         .collect();
     for sample in [
-        format!(r#"{{"msg":"api_key: ",zz{custom_tail}}}"#),
-        format!(r#"{{"msg":"api_key:{pad80}",zz{custom_tail}}}"#),
+        format!(r#"{{"msg":"{ak}: ",zz{custom_tail}}}"#),
+        format!(r#"{{"msg":"{ak}:{pad80}",zz{custom_tail}}}"#),
     ] {
         let bytes = sample.as_bytes();
         let findings = custom_engine.scan_slice(bytes);
