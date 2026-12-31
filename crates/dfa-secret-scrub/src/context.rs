@@ -297,53 +297,22 @@ impl ActiveContextWhitespace {
         }
 
         let b = input[i];
+        if i > 0 {
+            self.last2 = advance_prev2_slice(self.last2, &input[..i]);
+            self.offset += i as u64;
+        }
         if b == b'\r' || b == b'\n' {
-            if i > 0 {
-                self.last2 = advance_prev2_slice(self.last2, &input[..i]);
-                self.offset += i as u64;
-            }
             return WhitespaceStep::Done {
                 consumed: i,
                 next_pending: None,
             };
         }
 
-        if self.is_auth_header {
-            if i > 0 {
-                self.last2 = advance_prev2_slice(self.last2, &input[..i]);
-                self.offset += i as u64;
-            }
-            return WhitespaceStep::Done {
-                consumed: i,
-                next_pending: Some(PendingContext::after_header(
-                    self.key_id,
-                    ValueSyntax::AuthHeaderLine,
-                )),
-            };
-        }
-
-        if b == b'"' || b == b'\'' {
-            let consumed = i + 1;
-            self.last2 = advance_prev2_slice(self.last2, &input[..consumed]);
-            self.offset += consumed as u64;
-            return WhitespaceStep::Done {
-                consumed,
-                next_pending: Some(PendingContext::after_header(
-                    self.key_id,
-                    ValueSyntax::QuotedKv(b),
-                )),
-            };
-        }
-
-        if i > 0 {
-            self.last2 = advance_prev2_slice(self.last2, &input[..i]);
-            self.offset += i as u64;
-        }
         WhitespaceStep::Done {
             consumed: i,
-            next_pending: Some(PendingContext::after_header(
+            next_pending: Some(PendingContext::after_whitespace(
                 self.key_id,
-                ValueSyntax::UnquotedKv,
+                self.is_auth_header,
             )),
         }
     }
@@ -785,19 +754,20 @@ impl ActiveContextSuppression {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PendingContext {
     pub(crate) key_id: usize,
-    /// When `true`, the contextual key and separator were already emitted prior to
-    /// `window[0]`, so `window[0]` itself is `val_start` and a `NoMatch` must resume
-    /// scanning at `pos = 0` rather than skipping `window[0]`.
+    /// When `true`, the contextual key, separator, and horizontal whitespace were
+    /// already emitted prior to `window[0]`, so `window[0]` is the first value
+    /// boundary byte and a `NoMatch` must resume scanning at `pos = 0` rather
+    /// than skipping `window[0]`.
     pub(crate) detached: bool,
     state: ContextScanState,
 }
 
 impl PendingContext {
-    pub(crate) fn after_header(key_id: usize, syntax: ValueSyntax) -> Self {
+    pub(crate) fn after_whitespace(key_id: usize, is_auth_header: bool) -> Self {
         Self {
             key_id,
             detached: true,
-            state: ContextScanState::AfterHeader { syntax },
+            state: ContextScanState::AfterWhitespace { is_auth_header },
         }
     }
 }
@@ -805,8 +775,8 @@ impl PendingContext {
 #[derive(Clone, Copy, Debug)]
 enum ContextScanState {
     ParsingHeader,
-    AfterHeader {
-        syntax: ValueSyntax,
+    AfterWhitespace {
+        is_auth_header: bool,
     },
     ScanningValue {
         syntax: ValueSyntax,
@@ -1102,34 +1072,208 @@ fn parse_context_header(
         };
     }
 
-    let first = match window.get(p) {
+    match resolve_value_start(window, p, key.is_auth_header, is_eof) {
+        ValueStart::Ready { syntax, val_start } => HeaderParse::Ready { syntax, val_start },
+        ValueStart::NeedMore => HeaderParse::NeedMore,
+        ValueStart::NoMatch => HeaderParse::NoMatch,
+    }
+}
+
+/// Disjoint HTTP authentication scheme prefixes that carry no secret material
+/// when followed only by horizontal whitespace before a closing string quote,
+/// raw CR/LF, or EOF.
+const AUTH_SCHEME_PREFIXES: &[&[u8]] = &[
+    b"bearer",
+    b"basic",
+    b"digest",
+    b"token",
+    b"aws4-hmac-sha256",
+    b"negotiate",
+    b"ntlm",
+    b"oauth",
+    b"dpop",
+    b"hoba",
+    b"mutual",
+    b"scram-sha-256",
+    b"apikey",
+    b"api-key",
+];
+
+enum ClosingQuoteProbe {
+    Closing,
+    NotClosing,
+    NeedMore,
+}
+
+/// Determines whether a quote byte (`"` or `'`) immediately after a contextual
+/// separator closes an enclosing quoted string (e.g. `{"label":"Password:"}` or
+/// `{"msg":"api_key: "}`) rather than opening a quoted secret value.
+fn probe_closing_quote(window: &[u8], quote_pos: usize, is_eof: bool) -> ClosingQuoteProbe {
+    let q = window[quote_pos];
+    debug_assert!(q == b'"' || q == b'\'');
+    match window.get(quote_pos + 1) {
+        None => {
+            if is_eof {
+                ClosingQuoteProbe::Closing
+            } else {
+                ClosingQuoteProbe::NeedMore
+            }
+        }
+        Some(&next) if is_quote_close_follower(next) => ClosingQuoteProbe::Closing,
+        Some(&next) if (q == b'\'' && next == b'"') || (q == b'"' && next == b'\'') => {
+            match window.get(quote_pos + 2) {
+                None => {
+                    if is_eof {
+                        ClosingQuoteProbe::Closing
+                    } else {
+                        ClosingQuoteProbe::NeedMore
+                    }
+                }
+                Some(&after) if is_quote_close_follower(after) => ClosingQuoteProbe::Closing,
+                Some(_) => ClosingQuoteProbe::NotClosing,
+            }
+        }
+        Some(_) => ClosingQuoteProbe::NotClosing,
+    }
+}
+
+enum EmptyAuthSchemeProbe {
+    Empty,
+    HasValue,
+    NeedMore,
+}
+
+/// Checks whether an `Authorization` / `Proxy-Authorization` value consists only
+/// of a bare HTTP authentication scheme name plus optional horizontal whitespace
+/// directly before a closing quote, CR/LF, or EOF (e.g. `{"msg":"Authorization: Bearer "}`).
+fn probe_empty_auth_scheme(window: &[u8], val_start: usize, is_eof: bool) -> EmptyAuthSchemeProbe {
+    let rem = &window[val_start..];
+    let mut matched_len: Option<usize> = None;
+    let mut partial_prefix = false;
+
+    for &scheme in AUTH_SCHEME_PREFIXES {
+        if rem.len() >= scheme.len() {
+            if rem[..scheme.len()].eq_ignore_ascii_case(scheme) {
+                matched_len = Some(scheme.len());
+                break;
+            }
+        } else if scheme[..rem.len()].eq_ignore_ascii_case(rem) {
+            partial_prefix = true;
+        }
+    }
+
+    let Some(scheme_len) = matched_len else {
+        return if partial_prefix && !is_eof {
+            EmptyAuthSchemeProbe::NeedMore
+        } else {
+            EmptyAuthSchemeProbe::HasValue
+        };
+    };
+
+    let mut q = val_start + scheme_len;
+    let mut ws = 0usize;
+    while ws < MAX_SEPARATOR_WS {
+        match window.get(q) {
+            None => {
+                return if is_eof {
+                    EmptyAuthSchemeProbe::Empty
+                } else {
+                    EmptyAuthSchemeProbe::NeedMore
+                };
+            }
+            Some(&b) if is_horiz_ws(b) => {
+                q += 1;
+                ws += 1;
+            }
+            Some(_) => break,
+        }
+    }
+    if ws == MAX_SEPARATOR_WS {
+        return EmptyAuthSchemeProbe::HasValue;
+    }
+
+    match window.get(q) {
+        None => {
+            if is_eof {
+                EmptyAuthSchemeProbe::Empty
+            } else {
+                EmptyAuthSchemeProbe::NeedMore
+            }
+        }
+        Some(&b) if b == b'\r' || b == b'\n' => EmptyAuthSchemeProbe::Empty,
+        Some(&b) if b == b'"' || b == b'\'' => match probe_closing_quote(window, q, is_eof) {
+            ClosingQuoteProbe::Closing => EmptyAuthSchemeProbe::Empty,
+            ClosingQuoteProbe::NeedMore => EmptyAuthSchemeProbe::NeedMore,
+            ClosingQuoteProbe::NotClosing => EmptyAuthSchemeProbe::HasValue,
+        },
+        Some(_) => EmptyAuthSchemeProbe::HasValue,
+    }
+}
+
+enum ValueStart {
+    Ready {
+        syntax: ValueSyntax,
+        val_start: usize,
+    },
+    NeedMore,
+    NoMatch,
+}
+
+fn resolve_value_start(
+    window: &[u8],
+    pos: usize,
+    is_auth_header: bool,
+    is_eof: bool,
+) -> ValueStart {
+    let first = match window.get(pos) {
         None => {
             return if is_eof {
-                HeaderParse::NoMatch
+                ValueStart::NoMatch
             } else {
-                HeaderParse::NeedMore
-            }
+                ValueStart::NeedMore
+            };
         }
         Some(&b) => b,
     };
 
-    if key.is_auth_header {
-        return HeaderParse::Ready {
-            syntax: ValueSyntax::AuthHeaderLine,
-            val_start: p,
-        };
+    if first == b'\r' || first == b'\n' {
+        return ValueStart::NoMatch;
     }
 
     if first == b'"' || first == b'\'' {
-        HeaderParse::Ready {
-            syntax: ValueSyntax::QuotedKv(first),
-            val_start: p + 1,
-        }
-    } else {
-        HeaderParse::Ready {
-            syntax: ValueSyntax::UnquotedKv,
-            val_start: p,
-        }
+        return match probe_closing_quote(window, pos, is_eof) {
+            ClosingQuoteProbe::Closing => ValueStart::NoMatch,
+            ClosingQuoteProbe::NeedMore => ValueStart::NeedMore,
+            ClosingQuoteProbe::NotClosing => {
+                if is_auth_header {
+                    ValueStart::Ready {
+                        syntax: ValueSyntax::AuthHeaderLine,
+                        val_start: pos,
+                    }
+                } else {
+                    ValueStart::Ready {
+                        syntax: ValueSyntax::QuotedKv(first),
+                        val_start: pos + 1,
+                    }
+                }
+            }
+        };
+    }
+
+    if is_auth_header {
+        return match probe_empty_auth_scheme(window, pos, is_eof) {
+            EmptyAuthSchemeProbe::Empty => ValueStart::NoMatch,
+            EmptyAuthSchemeProbe::NeedMore => ValueStart::NeedMore,
+            EmptyAuthSchemeProbe::HasValue => ValueStart::Ready {
+                syntax: ValueSyntax::AuthHeaderLine,
+                val_start: pos,
+            },
+        };
+    }
+
+    ValueStart::Ready {
+        syntax: ValueSyntax::UnquotedKv,
+        val_start: pos,
     }
 }
 
@@ -1327,14 +1471,25 @@ pub(crate) fn resume_context_candidate(
 
             (syntax, val_start, val_start, false)
         }
-        ContextScanState::AfterHeader { syntax } => {
-            let val_start = cand;
+        ContextScanState::AfterWhitespace { is_auth_header } => {
+            let (syntax, val_start) =
+                match resolve_value_start(window, cand, is_auth_header, is_eof) {
+                    ValueStart::Ready { syntax, val_start } => (syntax, val_start),
+                    ValueStart::NeedMore => {
+                        return ContextEval::NeedMoreBytes(PendingContext {
+                            key_id,
+                            detached,
+                            state: ContextScanState::AfterWhitespace { is_auth_header },
+                        });
+                    }
+                    ValueStart::NoMatch => return ContextEval::NoMatch,
+                };
             match probe_pem_begin(window, val_start, is_eof) {
                 PemProbe::NeedMore => {
                     return ContextEval::NeedMoreBytes(PendingContext {
                         key_id,
                         detached,
-                        state: ContextScanState::AfterHeader { syntax },
+                        state: ContextScanState::AfterWhitespace { is_auth_header },
                     });
                 }
                 PemProbe::Begin {

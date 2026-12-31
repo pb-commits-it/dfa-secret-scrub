@@ -986,6 +986,323 @@ fn contextual_nearmiss_128k_counter_linearity() {
     );
 }
 
+#[test]
+fn quoted_strings_ending_with_sensitive_key_and_separator_preserve_valid_json_and_parity() {
+    let strict = Engine::strict_ruleset();
+    let mut cfg_with_token = ContextConfig::default();
+    cfg_with_token.keys.push(b"token".to_vec());
+    let engine = Engine::builder()
+        .with_context_config(cfg_with_token)
+        .build()
+        .expect("build with token key");
+
+    let policies = [
+        RedactionPolicy::static_mask(b"[REDACTED]").expect("mask"),
+        RedactionPolicy::rule_tagged(),
+        synth_hmac_policy(88),
+    ];
+    let static_policy = &policies[0];
+    let rule_tagged_policy = &policies[1];
+
+    // 1. Compact & spaced JSON strings ending in sensitive key + separator (and bare auth schemes)
+    //    must remain valid JSON with zero findings and zero over-redaction of surrounding syntax.
+    let pad64 = " ".repeat(64);
+    let pad96 = " ".repeat(96);
+    let harmless_json_cases: Vec<String> = vec![
+        r#"{"label":"Password:"}"#.to_string(),
+        r#"{"label": "Password:"}"#.to_string(),
+        r#"{"label":"Password:","ok":true}"#.to_string(),
+        r#"{"label": "Password:", "ok": true}"#.to_string(),
+        r#"{"label":"Password:" }"#.to_string(),
+        r#"{"msg":"token = "}"#.to_string(),
+        r#"{"msg": "token = "}"#.to_string(),
+        r#"{"msg":"token= "}"#.to_string(),
+        r#"{"msg": "token= ", "ok": true}"#.to_string(),
+        r#"{"msg":"token="}"#.to_string(),
+        r#"{"msg":"api_key: "}"#.to_string(),
+        r#"{"msg": "api_key: "}"#.to_string(),
+        r#"{"msg":"api_key: ","ok":true}"#.to_string(),
+        r#"{"msg": "api_key: ", "ok": true}"#.to_string(),
+        r#""api_key:""#.to_string(),
+        r#""Password:""#.to_string(),
+        r#"{"msg":"Authorization:"}"#.to_string(),
+        r#"{"msg":"Authorization: "}"#.to_string(),
+        r#"{"msg":"Authorization: Bearer "}"#.to_string(),
+        r#"{"msg": "Authorization: Bearer "}"#.to_string(),
+        r#"{"msg":"Authorization: Bearer ","ok":true}"#.to_string(),
+        r#"{"msg": "Authorization: Bearer ", "ok": true}"#.to_string(),
+        r#"{"msg":"Authorization: Bearer"}"#.to_string(),
+        r#"{"msg":"Authorization: Basic "}"#.to_string(),
+        r#"{"msg":"Authorization: Token "}"#.to_string(),
+        r#"{"msg":"Authorization: Digest "}"#.to_string(),
+        r#"{"msg":"authorization: bearer "}"#.to_string(),
+        r#"{"msg":"Authorization=Bearer "}"#.to_string(),
+        r#"{"msg":"Proxy-Authorization: Bearer "}"#.to_string(),
+        r#"{"msg":"Enter password:"}"#.to_string(),
+        r#"{"msg":"Please provide api_key: "}"#.to_string(),
+        r#"{"msg":"Missing header Authorization: Bearer "}"#.to_string(),
+        r#"["Password:", "token = ", "api_key: ", "Authorization: Bearer "]"#.to_string(),
+        r#"{"Password:": "label_value", "api_key: ": "other"}"#.to_string(),
+        r#"{"msg":"'Password:'"}"#.to_string(),
+        r#"{"msg":"Password: '"}"#.to_string(),
+        r#"{"msg":"'api_key: '","ok":true}"#.to_string(),
+        r#"{"url":"https://example.test/api?api_key="}"#.to_string(),
+        format!(r#"{{"msg":"api_key:{pad64}","ok":true}}"#),
+        format!(r#"{{"msg":"api_key:{pad96}","ok":true}}"#),
+        format!(r#"{{"msg":"Authorization:{pad64}","ok":true}}"#),
+        format!(r#"{{"msg":"Authorization:{pad96}","ok":true}}"#),
+        format!(r#"{{"msg":"Authorization:{pad96}Bearer ","ok":true}}"#),
+    ];
+
+    for case in &harmless_json_cases {
+        let bytes = case.as_bytes();
+        assert!(
+            is_valid_json(bytes),
+            "test fixture must be valid JSON: {case}"
+        );
+
+        for eng in [&strict, &engine] {
+            let findings = eng.scan_slice(bytes);
+            assert!(
+                findings.is_empty(),
+                "unexpected over-redaction findings {findings:?} for {case}"
+            );
+            for policy in &policies {
+                let scrubbed = eng.scrub_slice_with_policy(bytes, policy);
+                assert!(
+                    is_valid_json(&scrubbed),
+                    "scrubbed output broke JSON for {case}: {}",
+                    String::from_utf8_lossy(&scrubbed)
+                );
+                assert_eq!(
+                    scrubbed, bytes,
+                    "surrounding JSON syntax was modified for {case}"
+                );
+                assert_one_byte_parity_and_zero_bleed(eng, bytes, policy);
+
+                let (f_multi, out_multi) =
+                    run_stream_with_policy(eng, bytes, &[2, 3, 5, 7], policy);
+                assert_eq!(f_multi, findings);
+                assert_eq!(out_multi, scrubbed);
+            }
+            // Exhaustive 2-chunk cuts on the HMAC policy for compact cases.
+            if bytes.len() <= 96 {
+                let hmac = &policies[2];
+                for cut in 1..bytes.len() {
+                    let (f, out) = run_stream_with_policy(eng, bytes, &[cut, bytes.len()], hmac);
+                    assert!(f.is_empty(), "cut {cut} false finding on {case}");
+                    assert_eq!(out, bytes, "cut {cut} output mismatch on {case}");
+                }
+            }
+        }
+    }
+
+    // 2. Non-JSON quoted log strings and empty raw auth scheme headers remain intact.
+    let harmless_plain_cases = [
+        r#"msg="Enter password:" user="alice""#,
+        r#"msg='Enter password:' user='alice'"#,
+        "Authorization: Bearer \r\nHost: example.com\r\n",
+        "Authorization: Basic\nHost: example.com\n",
+    ];
+    for case in &harmless_plain_cases {
+        let bytes = case.as_bytes();
+        assert!(
+            engine.scan_slice(bytes).is_empty(),
+            "unexpected finding for {case:?}"
+        );
+        for policy in &policies {
+            assert_eq!(engine.scrub_slice_with_policy(bytes, policy), bytes);
+            assert_one_byte_parity_and_zero_bleed(&engine, bytes, policy);
+        }
+    }
+
+    // 3. Real secrets inside quoted strings (including alongside harmless labels) MUST redact cleanly
+    //    with valid JSON and 100% slice == stream parity across all policies.
+    let secret = synth_opaque_secret(16, 801);
+    let gh = synth_crc32_token(*b"ghp_", 802);
+
+    let json_secret_cases: Vec<(String, String)> = vec![
+        (
+            format!(r#"{{"label":"Password:","password":"{secret}"}}"#),
+            r#"{"label":"Password:","password":"[REDACTED]"}"#.to_string(),
+        ),
+        (
+            format!(r#"{{"label": "Password:", "password": "{secret}"}}"#),
+            r#"{"label": "Password:", "password": "[REDACTED]"}"#.to_string(),
+        ),
+        (
+            format!(r#"{{"msg":"api_key: ","secret":"{secret}"}}"#),
+            r#"{"msg":"api_key: ","secret":"[REDACTED]"}"#.to_string(),
+        ),
+        (
+            format!(r#"{{"msg":"Authorization: Bearer ","Authorization":"Bearer {secret}"}}"#),
+            r#"{"msg":"Authorization: Bearer ","Authorization":"[REDACTED]"}"#.to_string(),
+        ),
+        (
+            format!(r#"{{"msg":"password={secret}","ok":true}}"#),
+            r#"{"msg":"password=[REDACTED]","ok":true}"#.to_string(),
+        ),
+        (
+            format!(r#"{{"msg": "api_key: {secret}", "ok": true}}"#),
+            r#"{"msg": "api_key: [REDACTED]", "ok": true}"#.to_string(),
+        ),
+        (
+            format!(r#"{{"msg": "token={secret}", "ok": true}}"#),
+            r#"{"msg": "token=[REDACTED]", "ok": true}"#.to_string(),
+        ),
+        (
+            format!(r#"{{"msg": "password: '{secret}'", "ok": true}}"#),
+            r#"{"msg": "password: '[REDACTED]'", "ok": true}"#.to_string(),
+        ),
+        (
+            format!(r#"{{"msg": "password=\"{secret}\"", "ok": true}}"#),
+            r#"{"msg": "password=[REDACTED]", "ok": true}"#.to_string(),
+        ),
+    ];
+
+    for (input, expected_static) in &json_secret_cases {
+        let bytes = input.as_bytes();
+        let findings = engine.scan_slice(bytes);
+        assert_eq!(findings.len(), 1, "expected 1 finding for {input}");
+
+        let scrubbed_static = engine.scrub_slice_with_policy(bytes, static_policy);
+        assert!(
+            is_valid_json(&scrubbed_static),
+            "scrubbed secret JSON must remain valid: {}",
+            String::from_utf8_lossy(&scrubbed_static)
+        );
+        assert_eq!(
+            String::from_utf8(scrubbed_static).expect("utf8"),
+            *expected_static
+        );
+
+        for policy in &policies {
+            let scrubbed = engine.scrub_slice_with_policy(bytes, policy);
+            assert!(is_valid_json(&scrubbed));
+            assert!(
+                !scrubbed.windows(8).any(|w| w == &secret.as_bytes()[..8]),
+                "secret leaked for {input}"
+            );
+            assert_one_byte_parity_and_zero_bleed(&engine, bytes, policy);
+            for cut in 1..bytes.len() {
+                let (f, out) = run_stream_with_policy(&engine, bytes, &[cut, bytes.len()], policy);
+                assert_eq!(f, findings, "cut {cut} findings mismatch on {input}");
+                assert_eq!(out, scrubbed, "cut {cut} output mismatch on {input}");
+            }
+        }
+    }
+
+    // Promoted built-in token inside an embedded quoted KV still promotes cleanly.
+    let promoted_in_json = format!(r#"{{"msg":"api_key: {gh}","ok":true}}"#);
+    let promoted_out =
+        engine.scrub_slice_with_policy(promoted_in_json.as_bytes(), rule_tagged_policy);
+    assert!(is_valid_json(&promoted_out));
+    assert_eq!(
+        String::from_utf8(promoted_out).expect("utf8"),
+        r#"{"msg":"api_key: [REDACTED:GithubCrc32Token]","ok":true}"#
+    );
+    for policy in &policies {
+        assert_one_byte_parity_and_zero_bleed(&engine, promoted_in_json.as_bytes(), policy);
+    }
+
+    // Real quoted KV, nested-quote values, short auth tokens, and long-whitespace KV/auth values.
+    let pad80 = " ".repeat(80);
+    let non_json_secret_cases: Vec<(String, String)> = vec![
+        (
+            format!(r#"password="{secret}" next=ok"#),
+            r#"password="[REDACTED]" next=ok"#.to_string(),
+        ),
+        (
+            format!(r#"password: "{secret}" next=ok"#),
+            r#"password: "[REDACTED]" next=ok"#.to_string(),
+        ),
+        (
+            format!(r#"password='{secret}' next=ok"#),
+            r#"password='[REDACTED]' next=ok"#.to_string(),
+        ),
+        (
+            format!(r#"password:"'{secret}'" next=ok"#),
+            r#"password:"[REDACTED]" next=ok"#.to_string(),
+        ),
+        (
+            format!(r#"password:'"{secret}"' next=ok"#),
+            r#"password:'[REDACTED]' next=ok"#.to_string(),
+        ),
+        (
+            format!("Authorization: Bearer {secret}\r\nHost: example.com\r\n"),
+            "Authorization: [REDACTED]\r\nHost: example.com\r\n".to_string(),
+        ),
+        (
+            format!("Authorization: Bearer \"{secret}\"\r\nHost: example.com\r\n"),
+            "Authorization: [REDACTED]\r\nHost: example.com\r\n".to_string(),
+        ),
+        (
+            format!("Authorization: BasicAuth{secret}\r\n"),
+            "Authorization: [REDACTED]\r\n".to_string(),
+        ),
+        (
+            "Authorization: B\n".to_string(),
+            "Authorization: [REDACTED]\n".to_string(),
+        ),
+        (
+            "Authorization: Be".to_string(),
+            "Authorization: [REDACTED]".to_string(),
+        ),
+        (
+            format!(r#"password:{pad80}"{secret}" ok=1"#),
+            format!(r#"password:{pad80}"[REDACTED]" ok=1"#),
+        ),
+        (
+            format!("Authorization:{pad80}Bearer {secret}\n"),
+            format!("Authorization:{pad80}[REDACTED]\n"),
+        ),
+    ];
+
+    for (input, expected_static) in &non_json_secret_cases {
+        let bytes = input.as_bytes();
+        let findings = engine.scan_slice(bytes);
+        assert_eq!(findings.len(), 1, "expected 1 finding for {input:?}");
+        let scrubbed_static = engine.scrub_slice_with_policy(bytes, static_policy);
+        assert_eq!(
+            String::from_utf8(scrubbed_static).expect("utf8"),
+            *expected_static
+        );
+        for policy in &policies {
+            assert_one_byte_parity_and_zero_bleed(&engine, bytes, policy);
+        }
+    }
+
+    // 4. Custom prefix starting with `"` immediately after a closing quote (both short and
+    //    > MAX_SEPARATOR_WS whitespace) preserves exact slice == stream parity.
+    let custom_engine = Engine::builder()
+        .with_context_config(ContextConfig::default())
+        .add_custom_rule(CustomRuleSpec {
+            name: "QuotedAfterClose".to_string(),
+            prefixes: vec![b"\",zz".to_vec()],
+            pattern: r##"",zz[a-z]{8}"##.to_string(),
+            max_len: 16,
+            boundary: BoundaryMode::None,
+        })
+        .expect("custom")
+        .build()
+        .expect("build");
+    let custom_tail: String = (0..8)
+        .map(|i| (b'a' + ((i * 5 + 1) % 26) as u8) as char)
+        .collect();
+    for sample in [
+        format!(r#"{{"msg":"api_key: ",zz{custom_tail}}}"#),
+        format!(r#"{{"msg":"api_key:{pad80}",zz{custom_tail}}}"#),
+    ] {
+        let bytes = sample.as_bytes();
+        let findings = custom_engine.scan_slice(bytes);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].rule, RuleKind::Custom(0));
+        for policy in &policies {
+            assert_one_byte_parity_and_zero_bleed(&custom_engine, bytes, policy);
+        }
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(48))]
 
