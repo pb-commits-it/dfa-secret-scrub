@@ -13,7 +13,9 @@ use common::{
     b64url_encode, flip_tail_char, synth_aws_key_id, synth_crc32_token, synth_jwt, synth_luhn_card,
     synth_luhn_card_seeded, synth_pypi_macaroon, synth_slack_token, synth_stripe_key,
 };
-use dfa_secret_scrub::{Engine, Finding, MAX_FINDING_BYTES, STREAM_HOLDBACK_BYTES};
+use dfa_secret_scrub::{
+    Engine, Finding, RedactionPolicy, MAX_FINDING_BYTES, STREAM_HOLDBACK_BYTES,
+};
 use proptest::prelude::*;
 
 fn shared_engine() -> &'static Engine {
@@ -58,10 +60,10 @@ fn run_chunked(
 }
 
 fn build_corpus() -> (Vec<u8>, Vec<String>) {
-    let gh = synth_crc32_token([b'g', b'h', b'p', b'_'], 101);
+    let gh = synth_crc32_token(*b"ghp_", 101);
     let gh_bad = flip_tail_char(&gh);
-    let npm = synth_crc32_token([b'n', b'p', b'm', b'_'], 202);
-    let aws = synth_aws_key_id([b'A', b'K', b'I', b'A'], 303);
+    let npm = synth_crc32_token(*b"npm_", 202);
+    let aws = synth_aws_key_id(*b"AKIA", 303);
     let stripe = synth_stripe_key(b's', 28);
     let slack = synth_slack_token(b'b', 24);
     let pypi = synth_pypi_macaroon(0x02, b"pypi.org", b"stream-id-01");
@@ -129,7 +131,7 @@ fn fixed_chunk_sizes_and_aborted_jwt_embedded_tokens_match_slice() {
 #[test]
 fn zero_prefix_bleed_across_one_byte_splits() {
     let engine = shared_engine();
-    let gh = synth_crc32_token([b'g', b'h', b'p', b'_'], 777);
+    let gh = synth_crc32_token(*b"ghp_", 777);
     let jwt_hdr = b64url_encode(br#"{"alg":"HS256"}"#);
     let input = format!("prefix:{jwt_hdr}.{gh}!:suffix");
     let raw = input.as_bytes();
@@ -153,7 +155,7 @@ fn zero_prefix_bleed_across_one_byte_splits() {
 #[test]
 fn large_chunk_keeps_holdback_capacity_bounded() {
     let engine = shared_engine();
-    let gh = synth_crc32_token([b'g', b'h', b'p', b'_'], 888);
+    let gh = synth_crc32_token(*b"ghp_", 888);
     let mut big = vec![b' '; 70_000];
     big.extend_from_slice(gh.as_bytes());
     big.push(b' ');
@@ -187,7 +189,7 @@ fn github_token_strategy() -> impl Strategy<Value = String> {
 }
 
 fn npm_token_strategy() -> impl Strategy<Value = String> {
-    any::<u32>().prop_map(|seed| synth_crc32_token([b'n', b'p', b'm', b'_'], seed))
+    any::<u32>().prop_map(|seed| synth_crc32_token(*b"npm_", seed))
 }
 
 fn aws_token_strategy() -> impl Strategy<Value = String> {
@@ -385,7 +387,7 @@ impl Write for FailOnNthWrite {
 #[test]
 fn write_failure_poisons_scrubber_and_never_leaks_held_secret() {
     let engine = shared_engine();
-    let gh = synth_crc32_token([b'g', b'h', b'p', b'_'], 555);
+    let gh = synth_crc32_token(*b"ghp_", 555);
     let payload = format!("safe-prefix:{gh}:safe-suffix");
 
     let writer = FailOnNthWrite {
@@ -548,5 +550,72 @@ proptest! {
         prop_assert_eq!(sf, expected_findings.clone());
         prop_assert_eq!(scf, expected_findings);
         prop_assert!(out == expected_scrubbed);
+    }
+
+    #[test]
+    fn redaction_policies_match_slice_across_full_splits_and_zero_prefix_bleed(
+        core_rules in all_eight_rules_strategy(),
+        extra_parts in prop::collection::vec(segment_strategy(), 1..6),
+        delims in prop::collection::vec(delimiter_strategy(), 1..20),
+        splits in chunk_schedule_strategy(),
+        key_seed in any::<u8>(),
+    ) {
+        let engine = shared_engine();
+        let mut combined = Vec::with_capacity(core_rules.len() + extra_parts.len());
+        combined.extend(core_rules);
+        combined.extend(extra_parts);
+        let full = join_segments(&combined, &delims);
+        let bytes = full.as_bytes();
+
+        let key: Vec<u8> = (0u8..32)
+            .map(|i| key_seed.wrapping_add(i.wrapping_mul(29)).wrapping_add(3))
+            .collect();
+        let policies = [
+            RedactionPolicy::rule_tagged(),
+            RedactionPolicy::hmac_sha256(key).expect("valid 32-byte key"),
+        ];
+
+        for policy in &policies {
+            let expected_findings = engine.scan_slice(bytes);
+            let expected_scrubbed = engine.scrub_slice_with_policy(bytes, policy);
+
+            // Randomized 0..=65,536-byte split equivalence.
+            let mut scrubber = engine.stream_scrubber_with_policy(Vec::<u8>::new(), policy.clone());
+            let mut pos = 0usize;
+            let mut idx = 0usize;
+            while pos < bytes.len() {
+                let sz = splits[idx % splits.len()];
+                idx += 1;
+                let end = (pos + sz).min(bytes.len());
+                scrubber.write_chunk(&bytes[pos..end]).expect("vec write");
+                prop_assert!(scrubber.buffered_len() <= STREAM_HOLDBACK_BYTES);
+                prop_assert!(scrubber.buffer_capacity() <= STREAM_HOLDBACK_BYTES);
+                pos = end;
+            }
+            let (out, findings) = scrubber.finish().expect("vec finish");
+            prop_assert_eq!(findings, expected_findings.clone());
+            prop_assert!(out == expected_scrubbed);
+
+            // Strict 1-byte zero prefix bleed check.
+            let mut byte_scrubber =
+                engine.stream_scrubber_with_policy(Vec::<u8>::new(), policy.clone());
+            let mut prev_flushed = 0usize;
+            for (i, byte) in bytes.chunks(1).enumerate() {
+                byte_scrubber.write_chunk(byte).expect("vec write");
+                prop_assert!(byte_scrubber.buffered_len() <= STREAM_HOLDBACK_BYTES);
+                let flushed = byte_scrubber.writer_ref();
+                prop_assert!(flushed.len() <= expected_scrubbed.len());
+                prop_assert_eq!(
+                    &flushed[prev_flushed..],
+                    &expected_scrubbed[prev_flushed..flushed.len()],
+                    "premature prefix bleed under policy at input byte {}",
+                    i
+                );
+                prev_flushed = flushed.len();
+            }
+            let (byte_out, byte_findings) = byte_scrubber.finish().expect("vec finish");
+            prop_assert_eq!(byte_findings, expected_findings);
+            prop_assert!(byte_out == expected_scrubbed);
+        }
     }
 }

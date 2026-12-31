@@ -2,24 +2,30 @@
 //!
 //! Combines SIMD `Aho-Corasick` prefix prefiltering, precompiled non-backtracking
 //! deterministic finite automata, bounded-memory holdback carry across arbitrary
-//! chunk splits, and structural checksum validators (`CRC32`-Base62, `Luhn`,
-//! Binary V2 Macaroon, and `JWT` JSON header inspection).
+//! chunk splits, structural checksum validators (`CRC32`-Base62, `Luhn`,
+//! Binary V2 Macaroon, and `JWT` JSON header inspection), and configurable
+//! redaction policies (static masks, rule-tagged masks, and keyed `HMAC-SHA256`
+//! correlation placeholders).
 
 #![forbid(unsafe_code)]
 
 mod boundaries;
+mod crypto;
 mod decode;
+mod redact;
 mod rules;
 mod stream;
 mod validators;
 
 use core::ops::Range;
-use std::borrow::Cow;
 use std::io::Write;
 use std::sync::Arc;
 
+pub use crate::crypto::ZeroizingKey;
+pub use crate::redact::{RedactionError, RedactionMode, RedactionPolicy};
 use crate::rules::{CandidateEval, CompiledRuleset};
-pub use crate::stream::{StreamScanner, StreamScrubber};
+use crate::stream::ScrubPolicy;
+pub use crate::stream::{StreamMetrics, StreamScanner, StreamScrubber};
 
 /// Maximum byte length of any single finding enforced identically in slice and
 /// streaming modes.
@@ -127,14 +133,30 @@ impl Engine {
     /// Scans `input` in linear `O(n)` time and returns non-overlapping findings
     /// in ascending byte-offset order.
     pub fn scan_slice(&self, input: &[u8]) -> Vec<Finding> {
+        self.scan_slice_with_metrics(input).0
+    }
+
+    /// Scans `input` in linear `O(n)` time and returns both non-overlapping
+    /// findings and deterministic [`StreamMetrics`] work counters.
+    pub fn scan_slice_with_metrics(&self, input: &[u8]) -> (Vec<Finding>, StreamMetrics) {
         let mut findings = Vec::new();
+        let mut metrics = StreamMetrics {
+            bytes_scanned: input.len() as u64,
+            ..StreamMetrics::default()
+        };
         let mut scanner = self.inner.window_scanner(input, [None, None]);
         let mut pos = 0usize;
         while pos < input.len() {
             let Some(hit) = scanner.next_candidate(pos) else {
                 break;
             };
-            match self.inner.eval_candidate(hit, input, [None, None], true) {
+            match self.inner.eval_candidate(
+                hit,
+                input,
+                [None, None],
+                true,
+                &mut metrics.dfa_transitions,
+            ) {
                 CandidateEval::Match {
                     end,
                     checksum_verified,
@@ -144,6 +166,8 @@ impl Engine {
                         byte_range: (hit.pos as u64)..(end as u64),
                         checksum_verified,
                     });
+                    metrics.findings_count += 1;
+                    metrics.bytes_redacted += (end - hit.pos) as u64;
                     pos = end;
                 }
                 CandidateEval::NoMatch | CandidateEval::NeedMoreBytes(_) => {
@@ -151,7 +175,8 @@ impl Engine {
                 }
             }
         }
-        findings
+        metrics.prefilter_hits = scanner.prefilter_hits();
+        (findings, metrics)
     }
 
     /// Scans `input` in linear `O(n)` time and replaces every verified finding
@@ -161,12 +186,16 @@ impl Engine {
         let mut scanner = self.inner.window_scanner(input, [None, None]);
         let mut emitted = 0usize;
         let mut pos = 0usize;
+        let mut transitions = 0u64;
 
         while pos < input.len() {
             let Some(hit) = scanner.next_candidate(pos) else {
                 break;
             };
-            match self.inner.eval_candidate(hit, input, [None, None], true) {
+            match self
+                .inner
+                .eval_candidate(hit, input, [None, None], true, &mut transitions)
+            {
                 CandidateEval::Match { end, .. } => {
                     out.extend_from_slice(&input[emitted..hit.pos]);
                     out.extend_from_slice(replacement);
@@ -183,9 +212,42 @@ impl Engine {
         out
     }
 
+    /// Scans `input` in linear `O(n)` time and applies `policy` to every verified finding.
+    pub fn scrub_slice_with_policy(&self, input: &[u8], policy: &RedactionPolicy) -> Vec<u8> {
+        let mut out = Vec::with_capacity(input.len());
+        let mut scanner = self.inner.window_scanner(input, [None, None]);
+        let mut emitted = 0usize;
+        let mut pos = 0usize;
+        let mut transitions = 0u64;
+
+        while pos < input.len() {
+            let Some(hit) = scanner.next_candidate(pos) else {
+                break;
+            };
+            match self
+                .inner
+                .eval_candidate(hit, input, [None, None], true, &mut transitions)
+            {
+                CandidateEval::Match { end, .. } => {
+                    out.extend_from_slice(&input[emitted..hit.pos]);
+                    let _ =
+                        policy.write_replacement(hit.kind.as_str(), &input[hit.pos..end], &mut out);
+                    emitted = end;
+                    pos = end;
+                }
+                CandidateEval::NoMatch | CandidateEval::NeedMoreBytes(_) => {
+                    pos = hit.pos + 1;
+                }
+            }
+        }
+
+        out.extend_from_slice(&input[emitted..]);
+        out
+    }
+
     /// Creates a bounded `O(1)`-memory streaming scanner bound to this engine.
     pub fn stream_scanner(&self) -> StreamScanner<'_> {
-        StreamScanner::new(&self.inner)
+        StreamScanner::new(Arc::clone(&self.inner))
     }
 
     /// Creates a bounded `O(1)`-memory streaming scrubber writing scrubbed output
@@ -195,7 +257,11 @@ impl Engine {
         out: W,
         mask: &'a [u8],
     ) -> StreamScrubber<'a, W> {
-        StreamScrubber::new(&self.inner, out, Cow::Borrowed(mask))
+        StreamScrubber::new(
+            Arc::clone(&self.inner),
+            out,
+            ScrubPolicy::BorrowedMask(mask),
+        )
     }
 
     /// Creates a bounded `O(1)`-memory streaming scrubber taking ownership of `mask`.
@@ -204,7 +270,26 @@ impl Engine {
         out: W,
         mask: Vec<u8>,
     ) -> StreamScrubber<'_, W> {
-        StreamScrubber::new(&self.inner, out, Cow::Owned(mask))
+        StreamScrubber::new(Arc::clone(&self.inner), out, ScrubPolicy::OwnedMask(mask))
+    }
+
+    /// Creates a bounded `O(1)`-memory streaming scrubber using `policy`.
+    pub fn stream_scrubber_with_policy<W: Write>(
+        &self,
+        out: W,
+        policy: RedactionPolicy,
+    ) -> StreamScrubber<'_, W> {
+        StreamScrubber::new(Arc::clone(&self.inner), out, ScrubPolicy::Policy(policy))
+    }
+
+    /// Creates a `'static`-lifetime bounded `O(1)`-memory streaming scrubber backed
+    /// by an `Arc` clone of this engine's compiled ruleset and `policy`.
+    pub fn owned_stream_scrubber<W: Write>(
+        &self,
+        out: W,
+        policy: RedactionPolicy,
+    ) -> StreamScrubber<'static, W> {
+        StreamScrubber::new(Arc::clone(&self.inner), out, ScrubPolicy::Policy(policy))
     }
 }
 

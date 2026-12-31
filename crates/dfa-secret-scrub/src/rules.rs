@@ -97,6 +97,7 @@ pub(crate) struct WindowScanner<'a, 'b> {
     window: &'b [u8],
     prev2: [Option<u8>; 2],
     next_ac: Option<Option<CandidateHit>>,
+    prefilter_hits: u64,
 }
 
 impl<'a, 'b> WindowScanner<'a, 'b> {
@@ -111,7 +112,13 @@ impl<'a, 'b> WindowScanner<'a, 'b> {
             window,
             prev2,
             next_ac: None,
+            prefilter_hits: 0,
         }
+    }
+
+    #[inline]
+    pub(crate) fn prefilter_hits(&self) -> u64 {
+        self.prefilter_hits
     }
 
     #[inline]
@@ -143,12 +150,16 @@ impl<'a, 'b> WindowScanner<'a, 'b> {
         };
         let card_limit = ac_hit.map_or(self.window.len(), |h| h.pos);
         if let Some(card_pos) = find_card_candidate(self.window, start, card_limit, self.prev2) {
+            self.prefilter_hits += 1;
             return Some(CandidateHit {
                 pos: card_pos,
                 kind: RuleKind::PaymentCardLuhn,
                 start_state: self.rules.card_post4_state,
                 prefed: 4,
             });
+        }
+        if ac_hit.is_some() {
+            self.prefilter_hits += 1;
         }
         ac_hit
     }
@@ -280,6 +291,7 @@ impl CompiledRuleset {
         window: &[u8],
         prev2: [Option<u8>; 2],
         is_eof: bool,
+        dfa_transitions: &mut u64,
     ) -> CandidateEval {
         let cand = hit.pos;
         let kind = hit.kind;
@@ -308,7 +320,7 @@ impl CompiledRuleset {
             last_match: None,
             dead: false,
         };
-        self.resume_candidate(pending, window, cand, is_eof)
+        self.resume_candidate(pending, window, cand, is_eof, dfa_transitions)
     }
 
     /// Incrementally advances an in-flight candidate DFA from `pending.fed` so
@@ -319,6 +331,7 @@ impl CompiledRuleset {
         window: &[u8],
         cand: usize,
         is_eof: bool,
+        dfa_transitions: &mut u64,
     ) -> CandidateEval {
         let kind = pending.kind;
         let rule = &self.rules[kind.index()];
@@ -326,10 +339,11 @@ impl CompiledRuleset {
         let slice = &window[cand..limit];
 
         if !pending.dead {
+            let initial_fed = pending.fed;
             let mut state = pending.state;
             let mut last_match = pending.last_match;
             let mut dead = false;
-            let mut offset = pending.fed;
+            let mut offset = initial_fed;
             while offset < slice.len() {
                 state = rule.dfa.next_state(state, slice[offset]);
                 if rule.dfa.is_special_state(state) {
@@ -343,6 +357,7 @@ impl CompiledRuleset {
                 }
                 offset += 1;
             }
+            *dfa_transitions += (offset - initial_fed) as u64;
             pending.state = state;
             pending.last_match = last_match;
             pending.dead = dead;

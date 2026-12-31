@@ -22,14 +22,14 @@ fn assert_single(engine: &Engine, input: &str, rule: RuleKind, verified: bool) {
 #[test]
 fn github_and_npm_crc32_tokens_verify_and_reject_1bit_flips() {
     let engine = Engine::default_ruleset();
-    for second in [b'p', b'o', b'u', b's', b'r'] {
+    for second in *b"pousr" {
         let gh = synth_crc32_token([b'g', b'h', second, b'_'], u32::from(second));
         let gh_bad = flip_tail_char(&gh);
         assert_single(&engine, &gh, RuleKind::GithubCrc32Token, true);
         assert!(engine.scan_slice(gh_bad.as_bytes()).is_empty());
     }
 
-    let npm = synth_crc32_token([b'n', b'p', b'm', b'_'], 2);
+    let npm = synth_crc32_token(*b"npm_", 2);
     let npm_bad = flip_tail_char(&npm);
     assert_single(&engine, &npm, RuleKind::NpmCrc32Token, true);
     assert!(engine.scan_slice(npm_bad.as_bytes()).is_empty());
@@ -39,7 +39,7 @@ fn github_and_npm_crc32_tokens_verify_and_reject_1bit_flips() {
 fn aws_stripe_slack_and_pypi_validators() {
     let engine = Engine::default_ruleset();
 
-    let aws = synth_aws_key_id([b'A', b'K', b'I', b'A'], 7);
+    let aws = synth_aws_key_id(*b"AKIA", 7);
     assert_single(&engine, &aws, RuleKind::AwsAccessKeyId, false);
     let mut aws_bad = aws.into_bytes();
     aws_bad[10] = b'8'; // invalid RFC 4648 Base32 digit
@@ -126,7 +126,7 @@ fn payment_card_luhn_and_non_test_iin_filter() {
 #[test]
 fn scrub_slice_replaces_multiple_findings_with_exact_boundaries() {
     let engine = Engine::default_ruleset();
-    let gh = synth_crc32_token([b'g', b'h', b'p', b'_'], 42);
+    let gh = synth_crc32_token(*b"ghp_", 42);
     let visa = synth_luhn_card("453914", 16, Some('-'));
     let decoy = flip_tail_char(&gh);
     let log = format!(r#"{{"a":"{gh}","b":"{decoy}","c":"{visa}","d":"x{gh}"}}"#);
@@ -143,7 +143,7 @@ fn scrub_slice_replaces_multiple_findings_with_exact_boundaries() {
 #[test]
 fn aborted_jwt_prefix_rescan_finds_embedded_token() {
     let engine = Engine::default_ruleset();
-    let gh = synth_crc32_token([b'g', b'h', b'p', b'_'], 99);
+    let gh = synth_crc32_token(*b"ghp_", 99);
     let hdr = common::b64url_encode(br#"{"alg":"HS256"}"#);
     let input = format!("{hdr}.{gh}!");
     let got = engine.scan_slice(input.as_bytes());

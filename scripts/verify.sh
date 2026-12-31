@@ -5,6 +5,7 @@ CALLER_PWD="$(pwd -P)"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 
 export PATH="$ROOT/.toolchain/bin:$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
+export RUSTUP_AUTO_INSTALL=0
 
 normalize_path() {
   local raw="$1"
@@ -60,10 +61,25 @@ case "$RESOLVED_TARGET_DIR" in
     ;;
 esac
 
-CARGO_CMD=(cargo)
-if command -v rustup >/dev/null 2>&1 && rustup toolchain list | grep -q '^1\.85\.0'; then
-  CARGO_CMD=(cargo +1.85.0)
+if command -v rustup >/dev/null 2>&1; then
+  TOOLCHAINS="$(rustup toolchain list)"
+else
+  echo "FAIL: rustup is required for MSRV 1.85.0 verification" >&2
+  exit 1
 fi
+FOUND_MSRV=0
+while IFS= read -r tc_line; do
+  case "$tc_line" in
+    1.85.0*) FOUND_MSRV=1 ;;
+  esac
+done <<EOF_TC
+$TOOLCHAINS
+EOF_TC
+if [ "$FOUND_MSRV" -ne 1 ]; then
+  echo "FAIL: required MSRV toolchain 1.85.0 is not installed" >&2
+  exit 1
+fi
+CARGO_CMD=(cargo +1.85.0)
 
 echo "==> fmt (${CARGO_CMD[*]})"
 "${CARGO_CMD[@]}" fmt --all -- --check
@@ -119,7 +135,11 @@ require_or_warn_missing() {
 if command -v gitleaks >/dev/null 2>&1; then
   echo "==> gitleaks dir"
   gitleaks dir --redact --exit-code 1 --no-banner .
-  GIT_TOPLEVEL="$(git -C "$ROOT" rev-parse --show-toplevel 2>/dev/null || true)"
+  if GIT_TOPLEVEL="$(git -C "$ROOT" rev-parse --show-toplevel 2>/dev/null)"; then
+    :
+  else
+    GIT_TOPLEVEL=""
+  fi
   if [ -n "$GIT_TOPLEVEL" ]; then
     GIT_TOPLEVEL="$(cd "$GIT_TOPLEVEL" && pwd -P)"
   fi

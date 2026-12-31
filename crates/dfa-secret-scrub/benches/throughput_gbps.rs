@@ -2,7 +2,7 @@
 //! All credential fixtures are synthesized in RAM at runtime.
 
 use criterion::{black_box, criterion_group, criterion_main, Criterion, Throughput};
-use dfa_secret_scrub::Engine;
+use dfa_secret_scrub::{Engine, RedactionPolicy};
 
 const BASE62: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 
@@ -41,8 +41,8 @@ fn synth_crc32_token(prefix: [u8; 4], seed: u32) -> String {
 }
 
 fn build_json_http_log(target_bytes: usize, inject_secrets: bool) -> Vec<u8> {
-    let tok_gh = synth_crc32_token([b'g', b'h', b'p', b'_'], 1);
-    let tok_npm = synth_crc32_token([b'n', b'p', b'm', b'_'], 2);
+    let tok_gh = synth_crc32_token(*b"ghp_", 1);
+    let tok_npm = synth_crc32_token(*b"npm_", 2);
     let mut out = Vec::with_capacity(target_bytes + 512);
     let mut line_idx = 0usize;
     while out.len() < target_bytes {
@@ -89,6 +89,10 @@ fn bench_throughput(c: &mut Criterion) {
     let clean_log = build_json_http_log(ONE_MIB, false);
     let mixed_log = build_json_http_log(ONE_MIB, true);
     let mask = b"[REDACTED]";
+    let hmac_key: Vec<u8> = (0u8..32)
+        .map(|i| i.wrapping_mul(29).wrapping_add(7))
+        .collect();
+    let hmac_policy = RedactionPolicy::hmac_sha256(hmac_key).expect("32-byte key");
 
     let mut group = c.benchmark_group("throughput_1mib_json_http");
     group.throughput(Throughput::Bytes(ONE_MIB as u64));
@@ -107,6 +111,10 @@ fn bench_throughput(c: &mut Criterion) {
 
     group.bench_function("scrub_slice_mixed_secrets", |b| {
         b.iter(|| black_box(engine.scrub_slice(black_box(&mixed_log), mask)));
+    });
+
+    group.bench_function("scrub_slice_hmac_sha256_mixed", |b| {
+        b.iter(|| black_box(engine.scrub_slice_with_policy(black_box(&mixed_log), &hmac_policy)));
     });
 
     group.bench_function("stream_scrubber_64k_chunks_clean", |b| {

@@ -1,15 +1,23 @@
 //! Linear-time `O(n)` adversarial ReDoS bound proof test:
-//! 1. Doubling input size maintains `T(2N) / T(N) <= 2.3` across 64 KiB -> 256 KiB.
-//! 2. 128 KiB pathological inputs complete well under a shared-host-safe DoS ceiling
-//!    (default 5 ms; override with `DFA_SCRUB_BUDGET_US=500` on desktop CPUs).
+//! 1. Deterministic `StreamMetrics` counter assertions (debug + release):
+//!    doubling input size across 64 KiB -> 128 KiB -> 256 KiB satisfies
+//!    `dfa_transitions(2N) / dfa_transitions(N) <= 2.05`,
+//!    `prefilter_hits(2N) / prefilter_hits(N) <= 2.05`, and
+//!    `dfa_transitions / input.len() <= 24.0` across all adversarial corpora.
+//! 2. Release-only 128 KiB latency ceiling (`< 5 ms` default; override with
+//!    `DFA_SCRUB_BUDGET_US`) measured across interleaved rounds.
 
 mod common;
 
 use std::hint::black_box;
+#[cfg(not(debug_assertions))]
 use std::time::{Duration, Instant};
 
 use common::{b64url_encode, flip_tail_char, synth_luhn_card};
 use dfa_secret_scrub::Engine;
+
+const MAX_DFA_TRANSITIONS_PER_BYTE: f64 = 24.0;
+const MAX_COUNTER_DOUBLING_RATIO: f64 = 2.05;
 
 fn repeat_to(unit: &[u8], target: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(target);
@@ -20,27 +28,38 @@ fn repeat_to(unit: &[u8], target: usize) -> Vec<u8> {
     out
 }
 
-fn robust_duration(engine: &Engine, input: &[u8], reps: usize) -> Duration {
-    for _ in 0..5 {
+#[cfg(not(debug_assertions))]
+fn best_of_interleaved(
+    engine: &Engine,
+    input: &[u8],
+    rounds: usize,
+    reps_per_round: usize,
+) -> Duration {
+    for _ in 0..3 {
         let n = engine.scan_slice(black_box(input)).len();
         black_box(n);
     }
-    let mut samples = Vec::with_capacity(reps);
-    for _ in 0..reps {
-        let start = Instant::now();
-        let findings = engine.scan_slice(black_box(input));
-        let elapsed = start.elapsed();
-        assert!(
-            findings.is_empty(),
-            "adversarial near-miss should produce 0 findings"
-        );
-        black_box(findings);
-        samples.push(elapsed);
+    let mut best = Duration::MAX;
+    for _ in 0..rounds {
+        let mut samples = Vec::with_capacity(reps_per_round);
+        for _ in 0..reps_per_round {
+            let start = Instant::now();
+            let findings = engine.scan_slice(black_box(input));
+            let elapsed = start.elapsed();
+            assert!(
+                findings.is_empty(),
+                "adversarial near-miss should produce 0 findings"
+            );
+            black_box(findings);
+            samples.push(elapsed);
+        }
+        samples.sort_unstable();
+        let p10 = samples[samples.len() / 10];
+        if p10 < best {
+            best = p10;
+        }
     }
-    samples.sort_unstable();
-    // 10th percentile isolates true un-preempted CPU execution time on shared hosts
-    // while remaining impossible to game below actual instruction cost.
-    samples[samples.len() / 10]
+    best
 }
 
 fn adversarial_corpora(size: usize) -> Vec<(&'static str, Vec<u8>)> {
@@ -74,40 +93,73 @@ fn adversarial_corpora(size: usize) -> Vec<(&'static str, Vec<u8>)> {
 #[test]
 fn adversarial_128kib_completes_within_linear_budget_and_scales_linearly() {
     let engine = Engine::default_ruleset();
+    const K64: usize = 64 * 1024;
     const K128: usize = 128 * 1024;
-    let reps = if cfg!(debug_assertions) { 11 } else { 51 };
-    let budget_us: u64 = std::env::var("DFA_SCRUB_BUDGET_US")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(5_000);
+    const K256: usize = 256 * 1024;
 
-    for (name, corpus_128k) in adversarial_corpora(K128) {
-        let t_128k = robust_duration(&engine, &corpus_128k, reps);
-        #[cfg(not(debug_assertions))]
-        assert!(
-            t_128k < Duration::from_micros(budget_us),
-            "128 KiB {name} took {:?}, expected < {budget_us} us",
-            t_128k
-        );
-        black_box((name, t_128k, budget_us));
+    // 1. Deterministic O(n) work-counter proof (debug + release, 100% host-load invariant).
+    for (name, unit_256k) in adversarial_corpora(K256) {
+        let (f64, m64) = engine.scan_slice_with_metrics(&unit_256k[..K64]);
+        let (f128, m128) = engine.scan_slice_with_metrics(&unit_256k[..K128]);
+        let (f256, m256) = engine.scan_slice_with_metrics(&unit_256k[..K256]);
+
+        assert!(f64.is_empty() && f128.is_empty() && f256.is_empty());
+        assert_eq!(m64.bytes_scanned, K64 as u64);
+        assert_eq!(m128.bytes_scanned, K128 as u64);
+        assert_eq!(m256.bytes_scanned, K256 as u64);
+
+        for (size_label, len, m) in [
+            ("64k", K64, m64),
+            ("128k", K128, m128),
+            ("256k", K256, m256),
+        ] {
+            let trans_per_byte = m.dfa_transitions as f64 / len as f64;
+            assert!(
+                trans_per_byte <= MAX_DFA_TRANSITIONS_PER_BYTE,
+                "{name} ({size_label}): dfa_transitions/byte = {trans_per_byte:.3} > {MAX_DFA_TRANSITIONS_PER_BYTE}"
+            );
+        }
+
+        for (label, prev, next) in [("128k/64k", m64, m128), ("256k/128k", m128, m256)] {
+            let trans_ratio = next.dfa_transitions as f64 / prev.dfa_transitions.max(1) as f64;
+            assert!(
+                trans_ratio <= MAX_COUNTER_DOUBLING_RATIO,
+                "non-linear DFA transition scaling for {name} ({label}): {trans_ratio:.4} > {MAX_COUNTER_DOUBLING_RATIO} \
+                 (prev={}, next={})",
+                prev.dfa_transitions,
+                next.dfa_transitions
+            );
+
+            let hit_ratio = next.prefilter_hits as f64 / prev.prefilter_hits.max(1) as f64;
+            assert!(
+                hit_ratio <= MAX_COUNTER_DOUBLING_RATIO,
+                "non-linear prefilter hit scaling for {name} ({label}): {hit_ratio:.4} > {MAX_COUNTER_DOUBLING_RATIO} \
+                 (prev={}, next={})",
+                prev.prefilter_hits,
+                next.prefilter_hits
+            );
+        }
+        black_box((name, m64, m128, m256));
     }
 
-    // Strict linear scaling proof: T(2N) / T(N) <= 2.3 across 64 KiB -> 128 KiB -> 256 KiB
-    // (starting above the 32 KiB L1d cache cliff so ratios measure algorithmic scaling).
-    for (name, unit_256k) in adversarial_corpora(256 * 1024) {
-        let t64 = robust_duration(&engine, &unit_256k[..64 * 1024], reps).as_secs_f64();
-        let t128 = robust_duration(&engine, &unit_256k[..128 * 1024], reps).as_secs_f64();
-        let t256 = robust_duration(&engine, &unit_256k[..256 * 1024], reps).as_secs_f64();
+    // 2. Release-only 128 KiB DoS latency ceiling + advisory wall-clock ratio observation.
+    #[cfg(not(debug_assertions))]
+    {
+        let budget_us: u64 = std::env::var("DFA_SCRUB_BUDGET_US")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(5_000);
 
-        for (label, ratio) in [
-            ("128k/64k", t128 / t64.max(1e-9)),
-            ("256k/128k", t256 / t128.max(1e-9)),
-        ] {
+        for (name, corpus_256k) in adversarial_corpora(K256) {
+            let t_128k = best_of_interleaved(&engine, &corpus_256k[..K128], 3, 21);
             assert!(
-                ratio <= 2.3,
-                "non-linear scaling for {name} ({label}): ratio={ratio:.3} > 2.3 \
-                 (t64={t64:.6}s, t128={t128:.6}s, t256={t256:.6}s)"
+                t_128k < Duration::from_micros(budget_us),
+                "128 KiB {name} took {:?}, expected < {budget_us} us",
+                t_128k
             );
+            let t_256k = best_of_interleaved(&engine, &corpus_256k[..K256], 3, 15);
+            let advisory_ratio = t_256k.as_secs_f64() / t_128k.as_secs_f64().max(1e-9);
+            black_box((name, t_128k, t_256k, advisory_ratio));
         }
     }
 }

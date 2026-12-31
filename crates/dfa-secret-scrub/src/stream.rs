@@ -1,12 +1,33 @@
 //! Bounded-memory `O(1)` streaming scanner and scrubber guaranteed to match
-//! `Engine::scan_slice` and `Engine::scrub_slice` across arbitrary `1..=65536`
-//! byte chunk splits with zero secret-prefix bleed.
+//! `Engine::scan_slice` and `Engine::scrub_slice_with_policy` across arbitrary
+//! `1..=65536` byte chunk splits with zero secret-prefix bleed.
 
-use std::borrow::Cow;
+use core::marker::PhantomData;
 use std::io::{self, Write};
+use std::sync::Arc;
 
+use crate::crypto::zeroize_bytes;
+use crate::redact::RedactionPolicy;
 use crate::rules::{CandidateEval, CompiledRuleset, PendingCandidate, MAX_PREFIX_LEN};
 use crate::{Finding, STREAM_HOLDBACK_BYTES};
+
+/// Deterministic work, redaction, and memory-bound counters collected during
+/// slice or streaming execution.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StreamMetrics {
+    /// Total input bytes scanned.
+    pub bytes_scanned: u64,
+    /// Total verified findings emitted.
+    pub findings_count: u64,
+    /// Total matched secret bytes redacted.
+    pub bytes_redacted: u64,
+    /// Total prefilter candidate hits evaluated.
+    pub prefilter_hits: u64,
+    /// Total anchored DFA byte transitions executed.
+    pub dfa_transitions: u64,
+    /// Peak holdback buffer occupancy in bytes (`<= STREAM_HOLDBACK_BYTES`).
+    pub peak_holdback_bytes: usize,
+}
 
 #[inline]
 fn advance_prev2(prev2: [Option<u8>; 2], window: &[u8], consumed: usize) -> [Option<u8>; 2] {
@@ -20,13 +41,14 @@ fn advance_prev2(prev2: [Option<u8>; 2], window: &[u8], consumed: usize) -> [Opt
 trait StreamSink {
     type Error;
     fn on_plain(&mut self, bytes: &[u8]) -> Result<(), Self::Error>;
-    fn on_finding(&mut self, finding: Finding) -> Result<(), Self::Error>;
+    fn on_finding(&mut self, finding: Finding, matched: &[u8]) -> Result<(), Self::Error>;
 }
 
 /// Resolves all provably decided bytes in `window`, invoking `sink.on_plain` for safe
 /// byte runs and `sink.on_finding` for verified findings. Returns `(consumed, pending)`,
 /// where `window[consumed..]` is the unresolved tail (`<= MAX_FINDING_BYTES + 1` bytes
 /// when `!is_eof`, or `0` at EOF) and `pending`, if `Some`, is anchored at `window[consumed]`.
+#[allow(clippy::too_many_arguments)]
 fn process_window<S: StreamSink>(
     rules: &CompiledRuleset,
     window: &[u8],
@@ -34,6 +56,7 @@ fn process_window<S: StreamSink>(
     prev2: [Option<u8>; 2],
     initial_pending: Option<PendingCandidate>,
     is_eof: bool,
+    metrics: &mut StreamMetrics,
     sink: &mut S,
 ) -> Result<(usize, Option<PendingCandidate>), S::Error> {
     let mut emitted = 0usize;
@@ -41,16 +64,19 @@ fn process_window<S: StreamSink>(
 
     if let Some(pending) = initial_pending {
         let kind = pending.kind;
-        match rules.resume_candidate(pending, window, 0, is_eof) {
+        match rules.resume_candidate(pending, window, 0, is_eof, &mut metrics.dfa_transitions) {
             CandidateEval::Match {
                 end,
                 checksum_verified,
             } => {
-                sink.on_finding(Finding {
+                let finding = Finding {
                     rule: kind,
                     byte_range: base_offset..(base_offset + end as u64),
                     checksum_verified,
-                })?;
+                };
+                sink.on_finding(finding, &window[..end])?;
+                metrics.findings_count += 1;
+                metrics.bytes_redacted += end as u64;
                 emitted = end;
                 pos = end;
             }
@@ -65,7 +91,17 @@ fn process_window<S: StreamSink>(
     }
 
     let mut scanner = rules.window_scanner(window, prev2);
-    while pos < window.len() {
+    let result = loop {
+        if pos >= window.len() {
+            if window.len() > emitted {
+                if let Err(err) = sink.on_plain(&window[emitted..]) {
+                    break Err(err);
+                }
+                emitted = window.len();
+            }
+            break Ok((emitted, None));
+        }
+
         let Some(hit) = scanner.next_candidate(pos) else {
             let flush_to = if is_eof {
                 window.len()
@@ -73,28 +109,37 @@ fn process_window<S: StreamSink>(
                 window.len().saturating_sub(MAX_PREFIX_LEN - 1).max(pos)
             };
             if flush_to > emitted {
-                sink.on_plain(&window[emitted..flush_to])?;
+                if let Err(err) = sink.on_plain(&window[emitted..flush_to]) {
+                    break Err(err);
+                }
                 emitted = flush_to;
             }
-            return Ok((emitted, None));
+            break Ok((emitted, None));
         };
 
         let cand = hit.pos;
         if cand > emitted {
-            sink.on_plain(&window[emitted..cand])?;
+            if let Err(err) = sink.on_plain(&window[emitted..cand]) {
+                break Err(err);
+            }
             emitted = cand;
         }
 
-        match rules.eval_candidate(hit, window, prev2, is_eof) {
+        match rules.eval_candidate(hit, window, prev2, is_eof, &mut metrics.dfa_transitions) {
             CandidateEval::Match {
                 end,
                 checksum_verified,
             } => {
-                sink.on_finding(Finding {
+                let finding = Finding {
                     rule: hit.kind,
                     byte_range: (base_offset + cand as u64)..(base_offset + end as u64),
                     checksum_verified,
-                })?;
+                };
+                if let Err(err) = sink.on_finding(finding, &window[cand..end]) {
+                    break Err(err);
+                }
+                metrics.findings_count += 1;
+                metrics.bytes_redacted += (end - cand) as u64;
                 emitted = end;
                 pos = end;
             }
@@ -103,51 +148,42 @@ fn process_window<S: StreamSink>(
             }
             CandidateEval::NeedMoreBytes(next_pending) => {
                 debug_assert!(!is_eof);
-                return Ok((emitted, Some(next_pending)));
+                break Ok((emitted, Some(next_pending)));
             }
         }
-    }
+    };
 
-    if window.len() > emitted {
-        sink.on_plain(&window[emitted..])?;
-        emitted = window.len();
-    }
-    Ok((emitted, None))
+    metrics.prefilter_hits += scanner.prefilter_hits();
+    result
 }
 
-struct StreamCore<'a> {
-    rules: &'a CompiledRuleset,
+struct StreamCore {
+    rules: Arc<CompiledRuleset>,
     buf: Vec<u8>,
     base_offset: u64,
     prev2: [Option<u8>; 2],
     pending: Option<PendingCandidate>,
+    metrics: StreamMetrics,
 }
 
-impl<'a> StreamCore<'a> {
-    fn new(rules: &'a CompiledRuleset) -> Self {
+impl StreamCore {
+    fn new(rules: Arc<CompiledRuleset>) -> Self {
         Self {
             rules,
             buf: Vec::with_capacity(STREAM_HOLDBACK_BYTES),
             base_offset: 0,
             prev2: [None, None],
             pending: None,
+            metrics: StreamMetrics::default(),
         }
     }
 
     fn clear_sensitive(&mut self) {
-        self.buf.fill(0);
+        zeroize_bytes(&mut self.buf);
         self.buf.clear();
         self.pending = None;
     }
-}
 
-impl Drop for StreamCore<'_> {
-    fn drop(&mut self) {
-        self.clear_sensitive();
-    }
-}
-
-impl StreamCore<'_> {
     fn push_chunk<S: StreamSink>(
         &mut self,
         mut chunk: &[u8],
@@ -156,20 +192,23 @@ impl StreamCore<'_> {
         if chunk.is_empty() {
             return Ok(());
         }
+        self.metrics.bytes_scanned += chunk.len() as u64;
 
         while !self.buf.is_empty() && !chunk.is_empty() {
             let old_len = self.buf.len();
             let space = STREAM_HOLDBACK_BYTES - old_len;
             let take = space.min(chunk.len());
             self.buf.extend_from_slice(&chunk[..take]);
+            self.metrics.peak_holdback_bytes = self.metrics.peak_holdback_bytes.max(self.buf.len());
 
             let (consumed, next_pending) = process_window(
-                self.rules,
+                &self.rules,
                 &self.buf,
                 self.base_offset,
                 self.prev2,
                 self.pending.take(),
                 false,
+                &mut self.metrics,
                 sink,
             )?;
             self.prev2 = advance_prev2(self.prev2, &self.buf, consumed);
@@ -191,12 +230,13 @@ impl StreamCore<'_> {
             debug_assert!(self.buf.is_empty());
             debug_assert!(self.pending.is_none());
             let (consumed, next_pending) = process_window(
-                self.rules,
+                &self.rules,
                 chunk,
                 self.base_offset,
                 self.prev2,
                 None,
                 false,
+                &mut self.metrics,
                 sink,
             )?;
             self.prev2 = advance_prev2(self.prev2, chunk, consumed);
@@ -204,6 +244,7 @@ impl StreamCore<'_> {
             let tail = &chunk[consumed..];
             debug_assert!(tail.len() <= STREAM_HOLDBACK_BYTES);
             self.buf.extend_from_slice(tail);
+            self.metrics.peak_holdback_bytes = self.metrics.peak_holdback_bytes.max(self.buf.len());
             self.pending = next_pending;
         }
 
@@ -213,20 +254,28 @@ impl StreamCore<'_> {
     fn finish<S: StreamSink>(&mut self, sink: &mut S) -> Result<(), S::Error> {
         if !self.buf.is_empty() {
             let (consumed, _) = process_window(
-                self.rules,
+                &self.rules,
                 &self.buf,
                 self.base_offset,
                 self.prev2,
                 self.pending.take(),
                 true,
+                &mut self.metrics,
                 sink,
             )?;
             self.prev2 = advance_prev2(self.prev2, &self.buf, consumed);
             self.base_offset += consumed as u64;
+            zeroize_bytes(&mut self.buf);
             self.buf.clear();
         }
         self.pending = None;
         Ok(())
+    }
+}
+
+impl Drop for StreamCore {
+    fn drop(&mut self) {
+        self.clear_sensitive();
     }
 }
 
@@ -241,29 +290,41 @@ impl StreamSink for FindingsSink<'_> {
     }
 
     #[inline]
-    fn on_finding(&mut self, finding: Finding) -> Result<(), Self::Error> {
+    fn on_finding(&mut self, finding: Finding, _matched: &[u8]) -> Result<(), Self::Error> {
         self.0.push(finding);
         Ok(())
     }
 }
 
-struct ScrubSink<'a, W: Write> {
+pub(crate) enum ScrubPolicy<'a> {
+    BorrowedMask(&'a [u8]),
+    OwnedMask(Vec<u8>),
+    Policy(RedactionPolicy),
+}
+
+struct ScrubSink<'a, 'b, W: Write> {
     out: &'a mut W,
-    mask: &'a [u8],
+    policy: &'a ScrubPolicy<'b>,
     findings: &'a mut Vec<Finding>,
 }
 
-impl<W: Write> StreamSink for ScrubSink<'_, W> {
-    type Error = std::io::Error;
+impl<W: Write> StreamSink for ScrubSink<'_, '_, W> {
+    type Error = io::Error;
 
     #[inline]
-    fn on_plain(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+    fn on_plain(&mut self, bytes: &[u8]) -> io::Result<()> {
         self.out.write_all(bytes)
     }
 
     #[inline]
-    fn on_finding(&mut self, finding: Finding) -> std::io::Result<()> {
-        self.out.write_all(self.mask)?;
+    fn on_finding(&mut self, finding: Finding, matched: &[u8]) -> io::Result<()> {
+        match self.policy {
+            ScrubPolicy::BorrowedMask(mask) => self.out.write_all(mask)?,
+            ScrubPolicy::OwnedMask(mask) => self.out.write_all(mask)?,
+            ScrubPolicy::Policy(policy) => {
+                policy.write_replacement(finding.rule.as_str(), matched, self.out)?;
+            }
+        }
         self.findings.push(finding);
         Ok(())
     }
@@ -271,13 +332,15 @@ impl<W: Write> StreamSink for ScrubSink<'_, W> {
 
 /// Bounded `O(1)`-memory streaming detector returning exact absolute byte offsets.
 pub struct StreamScanner<'a> {
-    core: StreamCore<'a>,
+    core: StreamCore,
+    _marker: PhantomData<&'a ()>,
 }
 
-impl<'a> StreamScanner<'a> {
-    pub(crate) fn new(rules: &'a CompiledRuleset) -> Self {
+impl StreamScanner<'_> {
+    pub(crate) fn new(rules: Arc<CompiledRuleset>) -> Self {
         Self {
             core: StreamCore::new(rules),
+            _marker: PhantomData,
         }
     }
 
@@ -306,28 +369,33 @@ impl<'a> StreamScanner<'a> {
     pub fn buffer_capacity(&self) -> usize {
         self.core.buf.capacity()
     }
+
+    /// Snapshot of deterministic streaming work and holdback counters collected so far.
+    pub fn metrics(&self) -> StreamMetrics {
+        self.core.metrics
+    }
 }
 
 /// Bounded `O(1)`-memory streaming scrubber safe across `1`-byte chunk splits.
 ///
 /// If the underlying writer returns an error during [`Self::write_chunk`] or
-/// [`Self::finish`], the scrubber enters a poisoned state, zeroes and discards
-/// any held-back bytes so partial secrets cannot leak on retry, and returns an
-/// error on all subsequent calls.
+/// [`Self::finish`], the scrubber enters a poisoned state, performs best-effort
+/// zeroization and discards any held-back bytes so partial secrets cannot leak
+/// on retry, and returns an error on all subsequent calls.
 pub struct StreamScrubber<'a, W: Write> {
-    core: StreamCore<'a>,
+    core: StreamCore,
     out: W,
-    mask: Cow<'a, [u8]>,
+    policy: ScrubPolicy<'a>,
     findings: Vec<Finding>,
     poisoned: bool,
 }
 
 impl<'a, W: Write> StreamScrubber<'a, W> {
-    pub(crate) fn new(rules: &'a CompiledRuleset, out: W, mask: Cow<'a, [u8]>) -> Self {
+    pub(crate) fn new(rules: Arc<CompiledRuleset>, out: W, policy: ScrubPolicy<'a>) -> Self {
         Self {
             core: StreamCore::new(rules),
             out,
-            mask,
+            policy,
             findings: Vec::new(),
             poisoned: false,
         }
@@ -348,7 +416,7 @@ impl<'a, W: Write> StreamScrubber<'a, W> {
         }
         let mut sink = ScrubSink {
             out: &mut self.out,
-            mask: self.mask.as_ref(),
+            policy: &self.policy,
             findings: &mut self.findings,
         };
         if let Err(err) = self.core.push_chunk(chunk, &mut sink) {
@@ -373,7 +441,7 @@ impl<'a, W: Write> StreamScrubber<'a, W> {
         }
         let mut sink = ScrubSink {
             out: &mut self.out,
-            mask: self.mask.as_ref(),
+            policy: &self.policy,
             findings: &mut self.findings,
         };
         if let Err(err) = self.core.finish(&mut sink) {
@@ -392,6 +460,11 @@ impl<'a, W: Write> StreamScrubber<'a, W> {
     /// Allocated capacity of the holdback buffer (`<= STREAM_HOLDBACK_BYTES`).
     pub fn buffer_capacity(&self) -> usize {
         self.core.buf.capacity()
+    }
+
+    /// Snapshot of deterministic streaming work and holdback counters collected so far.
+    pub fn metrics(&self) -> StreamMetrics {
+        self.core.metrics
     }
 
     /// Shared reference to the underlying writer.

@@ -21,7 +21,8 @@ Log pipelines, Server-Sent Events (SSE) proxies, and CI output collectors face t
 - **Dual linear prefilter (`0` backtracking):** A `19`-prefix SIMD `Aho-Corasick` DFA (`aho-corasick`) paired with a `2x`-unrolled `u64` SWAR 4-digit payment-card prefilter and a cached per-window cursor (`O(n)` even on `1 MiB` digit floods).
 - **Precompiled anchored dense DFAs:** Built with `regex-automata::dfa::dense::DFA` (`MatchKind::All`, minimized) and precomputed post-prefix transition states; no backtracking regex engine is linked.
 - **Exact slice/stream equivalence:** `MAX_FINDING_BYTES = 1024` and `STREAM_HOLDBACK_BYTES = 2048` (`2 KiB`) are enforced identically across `scan_slice`, `scrub_slice`, `StreamScanner`, and `StreamScrubber`. Deterministic boundary tests plus `proptest` (`128`-case randomized equivalence and `1`-byte zero-prefix-bleed suites across all `8` rules, plus `32`-case multi-KiB `0..=65,536`-byte split seam tests) verify bit-for-bit slice/stream equality, strict `1`-byte zero prefix bleed, and `O(1)` (`<= 2 KiB`) holdback capacity.
-- **Fail-closed I/O poisoning & zeroing on drop:** If the underlying `std::io::Write` fails, `StreamScrubber` zeroes and clears its holdback buffer and poisons itself so retries cannot leak held bytes or duplicate findings; `StreamCore::drop` also zeroes the holdback buffer whenever a stream is dropped early.
+- **Fail-closed I/O poisoning & best-effort zeroization:** If the underlying `std::io::Write` fails, `StreamScrubber` performs best-effort zeroization (`fill(0)` + `core::hint::black_box` barrier) on its holdback buffer and poisons itself so retries cannot leak held bytes or duplicate findings; `StreamCore::drop`, `ZeroizingKey`, and internal SHA-256 / HMAC-SHA256 states likewise perform best-effort zeroization on drop (best-effort under `#![forbid(unsafe_code)]` Rust without external zeroize crates).
+- **Configurable redaction policies & deterministic metrics:** `RedactionPolicy` supports fixed static masks, `[REDACTED:<rule>]` rule-tagged masks, and keyed RFC 2104 `HMAC-SHA256` correlation placeholders (`16..=64` lowercase hex characters = `>= 64` bits). Unkeyed SHA-256 hashes are intentionally omitted because deterministic unkeyed digests over low-entropy credentials (payment cards, short passwords) can be reversed via offline dictionary enumeration. Note that deterministic keyed HMAC tags still allow a log reader to correlate equal values and rank their frequency. `StreamMetrics` exposes exact `bytes_scanned`, `findings_count`, `bytes_redacted`, `prefilter_hits`, `dfa_transitions`, and `peak_holdback_bytes` (`<= 2048` B).
 
 ## Supported Rules & Structural Validators
 
@@ -41,22 +42,28 @@ Log pipelines, Server-Sent Events (SSE) proxies, and CI output collectors face t
 ### Rust (`crates/dfa-secret-scrub`)
 
 ```rust
-use dfa_secret_scrub::Engine;
+use dfa_secret_scrub::{Engine, RedactionPolicy};
 
 let engine = Engine::default_ruleset();
 
-// Single-buffer scan and scrub
-let findings = engine.scan_slice(log_bytes);
+// Single-buffer scan and scrub (with deterministic StreamMetrics)
+let (findings, metrics) = engine.scan_slice_with_metrics(log_bytes);
 let clean = engine.scrub_slice(log_bytes, b"[REDACTED]");
 
+// Keyed HMAC-SHA256 correlation policy (16..=1024 B key, 16..=64 hex chars)
+let policy = RedactionPolicy::hmac_sha256(key_bytes)?;
+let correlated = engine.scrub_slice_with_policy(log_bytes, &policy);
+
 // Bounded O(1)-memory (<= 2 KiB holdback) streaming scrubber
-let mut scrubber = engine.stream_scrubber(Vec::new(), b"[REDACTED]");
+let mut scrubber = engine.stream_scrubber_with_policy(Vec::new(), policy);
 for chunk in log_bytes.chunks(1) {
     scrubber.write_chunk(chunk)?;
 }
+let stream_metrics = scrubber.metrics();
 let (scrubbed_bytes, stream_findings) = scrubber.finish()?;
-assert_eq!(scrubbed_bytes, clean);
+assert_eq!(scrubbed_bytes, correlated);
 assert_eq!(stream_findings, findings);
+assert!(stream_metrics.peak_holdback_bytes <= dfa_secret_scrub::STREAM_HOLDBACK_BYTES);
 ```
 
 ### Zero-Dependency Node.js 22+ WebAssembly `TransformStream` (`packages/dfa-secret-scrub-wasm`)
@@ -99,7 +106,7 @@ Linear ReDoS scaling ladder (`redos_scaling_ladder/jwt_nearmiss`, Criterion `n =
 
 ## Verification & Synthetic-Fixture Hygiene
 
-No real credentials and no full synthetic credential fixtures are committed in source, tests, benchmarks, or documentation (only short lexical detector prefixes, DFA grammars, and 6-digit test-IIN filter constants appear in rule definitions and boundary tests). All valid test/benchmark tokens and full checksum-failing decoys are synthesized in RAM at runtime. Run local secret scanning with `gitleaks dir --redact --exit-code 1` and `gitleaks git --redact --exit-code 1` (invoked automatically by `./scripts/verify.sh` when `gitleaks` is installed, or enforced fail-closed with `VERIFY_REQUIRE_SECURITY=1`).
+No real credentials and no full synthetic credential fixtures are committed in source, tests, benchmarks, or documentation (only short lexical detector prefixes, DFA grammars, and 6-digit test-IIN filter constants appear in rule definitions and boundary tests). All valid test/benchmark tokens and full checksum-failing decoys are synthesized in RAM at runtime. Local verification via `./scripts/verify.sh` requires `rustup` with the MSRV `1.85.0` toolchain (including the `wasm32-unknown-unknown` target) and Node.js 22+. Run local secret scanning with `gitleaks dir --redact --exit-code 1` and `gitleaks git --redact --exit-code 1` (invoked automatically by `./scripts/verify.sh` when `gitleaks` is installed, or enforced fail-closed with `VERIFY_REQUIRE_SECURITY=1`).
 
 ```bash
 # Local verification (zero-.github check, fmt, clippy on Rust 1.85.0, debug + release tests, WASM build, node --test, quick bench)
