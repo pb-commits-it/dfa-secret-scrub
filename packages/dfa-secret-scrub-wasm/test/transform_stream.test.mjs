@@ -5,7 +5,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { createSecretScrubTransformStream, scrubBytes } from "../src/index.mjs";
+import {
+  compileRuleset,
+  createSecretScrubTransformStream,
+  scrubBytes,
+} from "../src/index.mjs";
 
 const BASE62 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 const enc = new TextEncoder();
@@ -444,4 +448,159 @@ test("resolveWasmPath honors DFA_SECRET_SCRUB_WASM_PATH and CARGO_TARGET_DIR ove
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
+});
+
+function synthPem28(label, sep) {
+  const d = "-".repeat(5);
+  const b64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  const lines = [`${d}BEGIN ${label}${d}`];
+  for (let r = 0; r < 26; r++) {
+    let row = "";
+    for (let c = 0; c < 64; c++) {
+      row += b64[(r * 31 + c * 17 + 9) % b64.length];
+    }
+    lines.push(row);
+  }
+  lines.push(`${d}END ${label}${d}`);
+  return lines.join(sep);
+}
+
+test("v0.2 custom DFA rules, contextual JSON/Header/PEM, keyed hmac-sha256, and live StreamMetrics", async () => {
+  const ruleset = compileRuleset({
+    includeDefaults: true,
+    contextual: true,
+    customRules: [
+      {
+        name: "AcmeNodeTok",
+        prefixes: ["acme_nd_"],
+        pattern: "acme_nd_[A-Za-z0-9]{16,32}",
+        maxLen: 48,
+        boundary: "identifier",
+      },
+    ],
+  });
+
+  try {
+    const key = new Uint8Array(32).map((_, i) => (i * 23 + 7) & 0xff);
+    const pem = synthPem28(["RSA", "PRIVATE", "KEY"].join(" "), "\n");
+    assert.ok(pem.length >= 1704);
+    const customTok =
+      "acme_nd_" +
+      Array.from({ length: 20 }, (_, i) => BASE62[(i * 13 + 7) % BASE62.length]).join("");
+    const secretVal = Array.from(
+      { length: 16 },
+      (_, i) => BASE62[(i * 19 + 3) % BASE62.length],
+    ).join("");
+    const sse =
+      `data: {"password":"${secretVal}","tok":"${customTok}"}\n` +
+      `Authorization: Basic ${secretVal}\n` +
+      `private_key=${pem}\n` +
+      `tail=ok\n`;
+
+    const sliceRes = scrubBytes(enc.encode(sse), {
+      ruleset,
+      redaction: { mode: "hmac-sha256", key, prefix: "REDACTED:hmac:", hexChars: 20 },
+    });
+    const expectedText = dec.decode(sliceRes.output);
+    assert.equal(sliceRes.findings.length, 4);
+    assert.equal(sliceRes.findings[0].rule, "ContextualField");
+    assert.equal(sliceRes.findings[1].rule, "AcmeNodeTok");
+    assert.equal(sliceRes.findings[2].rule, "ContextualField");
+    assert.equal(sliceRes.findings[3].rule, "ContextualField");
+    assert.equal(sliceRes.metrics.bytesScanned, BigInt(enc.encode(sse).byteLength));
+    assert.equal(sliceRes.metrics.findingsCount, 4n);
+    assert.ok(sliceRes.metrics.peakHoldbackBytes <= 2048n);
+    assert.ok(!expectedText.includes(secretVal));
+    assert.ok(!expectedText.includes(customTok));
+    assert.ok(!expectedText.includes(pem.slice(40, 80)));
+    assert.ok(expectedText.endsWith("tail=ok\n"));
+
+    for (const chunkSize of [1, 7]) {
+      const seenMetrics = [];
+      const { text, findings } = await pipeChunked(sse, chunkSize, {
+        ruleset,
+        redaction: { mode: "hmac-sha256", key, prefix: "REDACTED:hmac:", hexChars: 20 },
+        onMetrics: (m) => seenMetrics.push(m),
+      });
+      assert.equal(text, expectedText, `chunk ${chunkSize} mismatch`);
+      assert.deepEqual(findings, sliceRes.findings);
+      assert.ok(seenMetrics.length >= 1);
+      const last = seenMetrics.at(-1);
+      assert.equal(last.bytesScanned, BigInt(enc.encode(sse).byteLength));
+      assert.equal(last.findingsCount, 4n);
+      assert.ok(last.peakHoldbackBytes <= 2048n);
+    }
+
+    // Rule-tagged redaction mode resolves custom rule names cleanly.
+    const ruleRes = scrubBytes(enc.encode(`a=${customTok}`), {
+      ruleset,
+      redaction: { mode: "rule" },
+    });
+    assert.equal(dec.decode(ruleRes.output), "a=[REDACTED:AcmeNodeTok]");
+  } finally {
+    ruleset.dispose();
+    ruleset.dispose(); // safe double-dispose
+  }
+
+  // Using a disposed ruleset throws cleanly.
+  assert.throws(() => scrubBytes(enc.encode("ok"), { ruleset }), Error);
+});
+
+test("v0.2 rejects unkeyed sha256, short hexChars, and DFA explosion without poisoning WASM", () => {
+  const key = new Uint8Array(32).fill(7);
+  assert.throws(
+    () =>
+      createSecretScrubTransformStream({
+        redaction: { mode: "sha256" },
+      }),
+    Error,
+  );
+  assert.throws(
+    () =>
+      createSecretScrubTransformStream({
+        redaction: { mode: "hmac-sha256", key, hexChars: 8 },
+      }),
+    RangeError,
+  );
+  assert.throws(
+    () =>
+      compileRuleset({
+        includeDefaults: false,
+        customRules: [
+          {
+            name: "Boom",
+            prefixes: ["acme_"],
+            pattern: "acme_[ab]{1,200}a[ab]{25}",
+            maxLen: 300,
+          },
+        ],
+      }),
+    Error,
+  );
+
+  // Subsequent normal scrub still succeeds cleanly (WASM not poisoned).
+  const ok = scrubBytes(enc.encode("still-healthy"));
+  assert.equal(dec.decode(ok.output), "still-healthy");
+  assert.equal(ok.metrics.bytesScanned, 13n);
+});
+
+test("index.d.ts exports match index.mjs runtime exports", () => {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const dts = fs.readFileSync(path.resolve(here, "../src/index.d.ts"), "utf8");
+  const mjs = fs.readFileSync(path.resolve(here, "../src/index.mjs"), "utf8");
+  for (const sym of [
+    "compileRuleset",
+    "createSecretScrubTransformStream",
+    "scrubBytes",
+  ]) {
+    assert.ok(mjs.includes(sym), `index.mjs missing export ${sym}`);
+    assert.ok(
+      dts.includes(`export function ${sym}`),
+      `index.d.ts missing declaration for ${sym}`,
+    );
+  }
+  assert.ok(dts.includes("StreamMetrics"));
+  assert.ok(dts.includes("CompiledRulesetHandle"));
+  assert.ok(dts.includes("ContextualField"));
+  assert.ok(!dts.includes('"sha256"'));
 });

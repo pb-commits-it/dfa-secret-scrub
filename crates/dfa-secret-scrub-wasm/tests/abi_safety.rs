@@ -1,12 +1,54 @@
 //! Native ABI boundary safety tests for `dfa-secret-scrub-wasm`.
 
+use std::sync::Mutex;
+
 use dfa_secret_scrub_wasm::{
-    alloc, dealloc, scrubber_findings_len, scrubber_finish, scrubber_free, scrubber_new,
-    scrubber_out_len, scrubber_push,
+    alloc, dealloc, engine_compile, engine_free, engine_rule_names_len, engine_rule_names_ptr,
+    last_error_len, last_error_ptr, scrubber_findings_len, scrubber_finish, scrubber_free,
+    scrubber_metrics_len, scrubber_metrics_ptr, scrubber_new, scrubber_new_with_config,
+    scrubber_out_len, scrubber_out_ptr, scrubber_push,
 };
+
+// All tests in this integration binary share the module's global WASM state singleton.
+static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+fn write_guest(bytes: &[u8]) -> (*mut u8, usize) {
+    if bytes.is_empty() {
+        return (core::ptr::null_mut(), 0);
+    }
+    let ptr = alloc(bytes.len());
+    assert!(!ptr.is_null(), "alloc({}) failed", bytes.len());
+    // SAFETY: `alloc` returns a valid writable buffer of `bytes.len()` bytes; this test runs natively.
+    unsafe {
+        core::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+    }
+    (ptr, bytes.len())
+}
+
+fn read_bytes(ptr: *const u8, len: usize) -> Vec<u8> {
+    if len == 0 {
+        return Vec::new();
+    }
+    assert!(!ptr.is_null());
+    // SAFETY: Pointer and length come directly from a live handle/error buffer owned by WasmState.
+    unsafe { core::slice::from_raw_parts(ptr, len).to_vec() }
+}
+
+fn read_last_error() -> String {
+    let bytes = read_bytes(last_error_ptr(), last_error_len());
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+fn decode_metrics_48(bytes: &[u8]) -> [u64; 6] {
+    assert_eq!(bytes.len(), 48);
+    core::array::from_fn(|i| {
+        u64::from_le_bytes(bytes[i * 8..i * 8 + 8].try_into().expect("8 bytes"))
+    })
+}
 
 #[test]
 fn rejects_invalid_allocs_forged_pointers_and_bad_handles() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     assert!(alloc(0).is_null());
     assert!(alloc(32 * 1024 * 1024).is_null());
 
@@ -14,6 +56,23 @@ fn rejects_invalid_allocs_forged_pointers_and_bad_handles() {
     let stack_byte = 42u8;
     assert_eq!(scrubber_new(&stack_byte as *const u8, 1), 0);
     assert_eq!(scrubber_new(core::ptr::null(), 1025), 0);
+    assert_eq!(engine_compile(&stack_byte as *const u8, 1), 0);
+    assert!(!read_last_error().is_empty());
+    assert_eq!(
+        scrubber_new_with_config(0, &stack_byte as *const u8, 1, core::ptr::null(), 0),
+        0
+    );
+    assert_eq!(
+        scrubber_new_with_config(0, core::ptr::null(), 0, &stack_byte as *const u8, 1),
+        0
+    );
+
+    // Oversized engine config (> 64 KiB) rejected cleanly.
+    let big = vec![b' '; 65_537];
+    let (bp, bl) = write_guest(&big);
+    assert_eq!(engine_compile(bp, bl), 0);
+    assert!(read_last_error().contains("65536") || read_last_error().contains("exceeds"));
+    dealloc(bp, bl);
 
     // Valid empty mask (len == 0) creates a valid handle.
     let h = scrubber_new(core::ptr::null(), 0);
@@ -37,4 +96,200 @@ fn rejects_invalid_allocs_forged_pointers_and_bad_handles() {
     dealloc(p, 8);
     dealloc(p, 16);
     dealloc(p, 16);
+}
+
+#[test]
+fn v02_engine_compile_dfa_explosion_hmac_validation_and_metrics() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // 1. DFA state explosion fails closed with handle 0 and diagnostic in last_error.
+    let bad_cfg = br#"{"includeDefaults":false,"customRules":[{"name":"Explode","prefixes":["acme_"],"pattern":"acme_[ab]{1,200}a[ab]{25}","maxLen":300}]}"#;
+    let (cp, cl) = write_guest(bad_cfg);
+    assert_eq!(engine_compile(cp, cl), 0);
+    let err = read_last_error();
+    assert!(
+        !err.is_empty(),
+        "expected non-empty last_error on DFA explosion"
+    );
+    dealloc(cp, cl);
+
+    // 2. Reject unkeyed "sha256" and short hexChars < 16.
+    let probe_key: Vec<u8> = (0u8..32)
+        .map(|i| i.wrapping_mul(11).wrapping_add(7))
+        .collect();
+    for bad_pol in [
+        br#"{"mode":"sha256"}"#.as_slice(),
+        br#"{"mode":"hmac-sha256","hexChars":8}"#,
+        br#"{"mode":"hmac-sha256","hexChars":15}"#,
+        br#"{"mode":"hmac-sha256","hexChars":65}"#,
+    ] {
+        let (pp, pl) = write_guest(bad_pol);
+        let (kp, kl) = write_guest(&probe_key);
+        assert_eq!(scrubber_new_with_config(0, pp, pl, kp, kl), 0);
+        assert!(!read_last_error().is_empty());
+        dealloc(pp, pl);
+        dealloc(kp, kl);
+    }
+
+    // 3. Valid custom + contextual engine with keyed hmac-sha256 policy & 48-byte LE metrics.
+    let cfg = br#"{"includeDefaults":true,"contextual":true,"customRules":[{"name":"AcmeTok","prefixes":["acme_tok_"],"pattern":"acme_tok_[A-Za-z0-9]{16,32}","maxLen":48}]}"#;
+    let (cp, cl) = write_guest(cfg);
+    let eh = engine_compile(cp, cl);
+    dealloc(cp, cl);
+    assert_ne!(eh, 0, "compile failed: {}", read_last_error());
+
+    let names = String::from_utf8(read_bytes(
+        engine_rule_names_ptr(eh),
+        engine_rule_names_len(eh),
+    ))
+    .expect("utf8");
+    assert!(names.contains("0=GithubCrc32Token\n"));
+    assert!(names.contains("8=ContextualField\n"));
+    assert!(names.contains("16=AcmeTok\n"));
+
+    let pol = br#"{"mode":"hmac-sha256","prefix":"tag:","hexChars":20}"#;
+    let (pp, pl) = write_guest(pol);
+    let key_bytes: Vec<u8> = (0u8..32)
+        .map(|i| i.wrapping_mul(19).wrapping_add(5))
+        .collect();
+    let (kp, kl) = write_guest(&key_bytes);
+    let sh = scrubber_new_with_config(eh, pp, pl, kp, kl);
+    dealloc(pp, pl);
+    dealloc(kp, kl);
+    assert_ne!(
+        sh,
+        0,
+        "scrubber_new_with_config failed: {}",
+        read_last_error()
+    );
+
+    // Freeing engine while scrubber is live must keep scrubber working safely,
+    // and prevent new scrubbers from attaching to the freed engine handle.
+    engine_free(eh);
+    engine_free(eh); // safe double-free no-op
+    assert_eq!(
+        scrubber_new_with_config(eh, core::ptr::null(), 0, core::ptr::null(), 0),
+        0
+    );
+
+    let synth_tok = format!(
+        "acme_tok_{}",
+        (0u8..20)
+            .map(|i| (b'a' + (i % 26)) as char)
+            .collect::<String>()
+    );
+    let msg = format!("tok={synth_tok} ");
+    let (ip, il) = write_guest(msg.as_bytes());
+    let rc = scrubber_push(sh, ip, il);
+    dealloc(ip, il);
+    assert!(rc >= 0, "push failed: {rc}");
+    let out1 = read_bytes(scrubber_out_ptr(sh), scrubber_out_len(sh));
+    let fin_rc = scrubber_finish(sh);
+    assert!(fin_rc >= 0);
+    let out2 = read_bytes(scrubber_out_ptr(sh), scrubber_out_len(sh));
+    let full_out = [out1, out2].concat();
+    let full_str = String::from_utf8(full_out).expect("utf8");
+    assert!(full_str.starts_with("tok=[tag:"));
+    assert!(full_str.ends_with("] "));
+    assert_eq!(full_str.len(), "tok=[tag:".len() + 20 + "] ".len());
+
+    let metrics = decode_metrics_48(&read_bytes(
+        scrubber_metrics_ptr(sh),
+        scrubber_metrics_len(sh),
+    ));
+    assert_eq!(metrics[0], msg.len() as u64); // bytes_scanned
+    assert_eq!(metrics[1], 1); // findings_count
+    assert_eq!(metrics[2], synth_tok.len() as u64); // bytes_redacted
+    assert!(metrics[3] >= 1); // prefilter_hits
+    assert!(metrics[4] > 0); // dfa_transitions
+    assert!(metrics[5] <= 2048); // peak_holdback_bytes
+
+    scrubber_free(sh);
+}
+
+#[test]
+fn engine_dfa_budget_held_until_last_scrubber_freed_and_reclaimed_afterward() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    // 1. MAX_ENGINES = 64 limit with tiny custom-only engines.
+    let tiny_cfg = br#"{"includeDefaults":false,"customRules":[{"name":"Tiny","prefixes":["tny_"],"pattern":"tny_[a-z]{4}","maxLen":12}]}"#;
+    let (tp, tl) = write_guest(tiny_cfg);
+    let mut tiny_engines = Vec::new();
+    for _ in 0..64 {
+        let eh = engine_compile(tp, tl);
+        assert_ne!(
+            eh,
+            0,
+            "expected up to 64 tiny engines: {}",
+            read_last_error()
+        );
+        tiny_engines.push(eh);
+    }
+    assert_eq!(engine_compile(tp, tl), 0, "65th engine must be rejected");
+    assert!(read_last_error().contains("64"));
+    for eh in tiny_engines {
+        engine_free(eh);
+    }
+    dealloc(tp, tl);
+
+    // 2. Global 16 MiB DFA budget (MAX_TOTAL_ENGINE_DFA_BYTES) + live-scrubber retention:
+    //    Compile engines with ~400 KiB+ total DFA memory (multiple custom rules per engine),
+    //    attach a live scrubber, immediately call engine_free(), and verify the 16 MiB budget
+    //    is hit strictly before 64 engines AND is NOT reclaimed until scrubber_free() runs.
+    let mut custom_specs = Vec::new();
+    // Linear chain with 40 distinct byte classes and 100+ states: deterministic O(n)
+    // compile (< 1 ms per rule) with ~40-80 KiB dense DFA table per rule => 16 rules
+    // exceed ~1 MiB per engine and hit the 16 MiB global budget in < 20 engines.
+    let seg = "aAbBcCdDeEfFgGhHiIjJkKlLmMnNoOpPqQrRsStTuUvVwWxXyYzZ";
+    let body = format!("{seg}{seg}");
+    for i in 0..16 {
+        custom_specs.push(format!(
+            r#"{{"name":"B{i}","prefixes":["p{:02}_"],"pattern":"p{:02}_{body}[0-9]?","maxLen":120}}"#,
+            i, i
+        ));
+    }
+    let heavy_cfg = format!(
+        r#"{{"includeDefaults":false,"customRules":[{}]}}"#,
+        custom_specs.join(",")
+    );
+    let (cp, cl) = write_guest(heavy_cfg.as_bytes());
+
+    let mut live_scrubbers = Vec::new();
+    let mut budget_error = String::new();
+    for _ in 0..64 {
+        let eh = engine_compile(cp, cl);
+        if eh == 0 {
+            budget_error = read_last_error();
+            break;
+        }
+        let sh = scrubber_new_with_config(eh, core::ptr::null(), 0, core::ptr::null(), 0);
+        assert_ne!(sh, 0);
+        // Immediately free engine while scrubber remains live!
+        engine_free(eh);
+        live_scrubbers.push(sh);
+    }
+    assert!(
+        budget_error.contains("budget") || budget_error.contains("16777216"),
+        "expected 16 MiB DFA budget error before 64 engines (got {budget_error:?} after {} engines)",
+        live_scrubbers.len()
+    );
+    assert!(
+        live_scrubbers.len() < 64,
+        "must hit 16 MiB budget strictly before MAX_ENGINES=64"
+    );
+
+    // Releasing all live scrubbers MUST reclaim the held engine records & 16 MiB DFA budget.
+    for sh in live_scrubbers {
+        scrubber_free(sh);
+    }
+
+    // Compiling again now succeeds!
+    let eh_after = engine_compile(cp, cl);
+    dealloc(cp, cl);
+    assert_ne!(
+        eh_after,
+        0,
+        "engine_compile must succeed after freeing scrubbers: {}",
+        read_last_error()
+    );
+    engine_free(eh_after);
 }

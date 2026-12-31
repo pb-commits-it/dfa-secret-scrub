@@ -125,19 +125,41 @@ cargo run --locked --release --bin dfa-secret-scrub -- \
 `packages/dfa-secret-scrub-wasm` is currently a source-built private workspace package (`"private": true`); build the WASM artifact with `cargo build -p dfa-secret-scrub-wasm --target wasm32-unknown-unknown --locked --release` before importing locally.
 
 ```ts
-import { createSecretScrubTransformStream } from "dfa-secret-scrub-wasm";
+import {
+  compileRuleset,
+  createSecretScrubTransformStream,
+} from "dfa-secret-scrub-wasm";
+
+const ruleset = compileRuleset({
+  includeDefaults: true,
+  contextual: true,
+  customRules: [
+    {
+      name: "AcmeServiceToken",
+      prefixes: ["acme_tok_"],
+      pattern: "acme_tok_[A-Za-z0-9]{24,48}",
+      maxLen: 64,
+      boundary: "identifier",
+    },
+  ],
+});
 
 const scrub = createSecretScrubTransformStream({
-  replacement: "[REDACTED]",
+  ruleset,
+  redaction: { mode: "hmac-sha256", key: hmacKeyBytes, hexChars: 16 },
   onFinding: (finding) => {
     console.error(finding.rule, finding.startOffset, finding.endOffset, finding.checksumVerified);
+  },
+  onMetrics: (metrics) => {
+    console.error(metrics.bytesScanned, metrics.peakHoldbackBytes);
   },
 });
 
 const safeStream = sseByteStream.pipeThrough(scrub);
+// Call ruleset.dispose() (or `using ruleset = compileRuleset(...)`) when done.
 ```
 
-The WASM crate (`crates/dfa-secret-scrub-wasm`) uses a validated guest allocation registry and opaque handle table with zero `unsafe {}` blocks (`#![deny(unsafe_code)]`; only the `#[no_mangle]` export attributes are scoped) and zeroes transient input and output buffers after use. Runtime JS ships as Node.js 22+ ES modules (`src/index.mjs`, `src/stream.mjs`) paired with strict TypeScript declarations (`src/index.d.ts`) and zero npm dependencies.
+The WASM crate (`crates/dfa-secret-scrub-wasm`) uses a validated guest allocation registry, opaque handle tables, and a global `16 MiB` compiled-engine DFA memory cap (held until the last referencing scrubber is freed) with zero `unsafe {}` blocks (`#![deny(unsafe_code)]`; only the `#[no_mangle]` export attributes are scoped) and performs best-effort zeroization on transient input, output, and guest HMAC key buffers after use. Runtime JS ships as Node.js 22+ ES modules (`src/index.mjs`, `src/stream.mjs`) paired with strict TypeScript declarations (`src/index.d.ts`, widening `RuleName` with `"ContextualField"` and custom rule strings as a pre-1.0 `0.1` -> `0.2` evolution) and zero npm dependencies.
 
 ## Measured Performance
 
