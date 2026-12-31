@@ -79,7 +79,7 @@ pub struct CompileLimits {
     pub max_nfa_size_bytes: usize,
     /// Maximum dense DFA size per custom rule in bytes (default `512 KiB`).
     pub max_dfa_size_bytes: usize,
-    /// Maximum cumulative DFA memory across all compiled rules in bytes (default `4 MiB`).
+    /// Maximum cumulative DFA memory across all compiled rule and prefilter automata in bytes (default `4 MiB`).
     pub max_total_dfa_bytes: usize,
     /// Maximum regex syntax AST nesting depth (default `16`).
     pub max_syntax_nest_limit: u32,
@@ -154,7 +154,7 @@ pub enum CompileError {
     NfaSizeLimitExceeded { rule: String, message: String },
     /// Dense DFA determinization or size exceeded `max_dfa_size_bytes`.
     DfaSizeLimitExceeded { rule: String, message: String },
-    /// Cumulative DFA memory across all compiled rules exceeded `max_total_dfa_bytes`.
+    /// Cumulative DFA memory across all compiled rule and prefilter automata exceeded `max_total_dfa_bytes`.
     TotalDfaBudgetExceeded { total: usize, max: usize },
     /// Trigger prefix reached a dead or quit state in its own rule's DFA.
     PrefixNotMatchedByPattern { rule: String, prefix: String },
@@ -564,7 +564,17 @@ impl EngineBuilder {
         // 2. Validate contextual config (if enabled) and unified pairwise trigger disjointness
         //    across the full union: built-in prefixes ∪ custom prefixes ∪ contextual keys.
         let compiled_context = match self.context_config {
-            Some(cfg) => Some(CompiledContext::validate_and_compile(cfg)?),
+            Some(cfg) => {
+                let ctx = CompiledContext::validate_and_compile(cfg)?;
+                let ctx_bytes = ctx.ac.memory_usage();
+                if ctx_bytes > self.limits.max_total_dfa_bytes {
+                    return Err(CompileError::TotalDfaBudgetExceeded {
+                        total: ctx_bytes,
+                        max: self.limits.max_total_dfa_bytes,
+                    });
+                }
+                Some(ctx)
+            }
             None => None,
         };
 
@@ -591,6 +601,9 @@ impl EngineBuilder {
         // 3. Compile custom DFAs directly from validated look-around-free HIR.
         let mut compiled_customs: Vec<CompiledCustomRule> =
             Vec::with_capacity(self.custom_rules.len());
+        let mut running_dfa_bytes = compiled_context
+            .as_ref()
+            .map_or(0, |ctx| ctx.ac.memory_usage());
 
         for spec in self.custom_rules {
             let hir = ParserBuilder::new()
@@ -635,6 +648,14 @@ impl EngineBuilder {
                     rule: spec.name.clone(),
                     message: err.to_string(),
                 })?;
+
+            running_dfa_bytes = running_dfa_bytes.saturating_add(dfa.memory_usage());
+            if running_dfa_bytes > self.limits.max_total_dfa_bytes {
+                return Err(CompileError::TotalDfaBudgetExceeded {
+                    total: running_dfa_bytes,
+                    max: self.limits.max_total_dfa_bytes,
+                });
+            }
 
             let start = dfa.universal_start_state(Anchored::Yes).ok_or_else(|| {
                 CompileError::UnsupportedLookAround {

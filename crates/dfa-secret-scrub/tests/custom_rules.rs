@@ -362,6 +362,102 @@ fn anti_dos_limits_reject_state_explosion_lookaround_prefix_match_and_amplificat
 }
 
 #[test]
+fn prefilter_and_context_automata_count_toward_total_dfa_budget() {
+    use dfa_secret_scrub::ContextConfig;
+
+    // 1. Contextual key Aho-Corasick DFA memory is counted in dfa_memory_bytes().
+    let default_bytes = Engine::default_ruleset().dfa_memory_bytes();
+    let strict_bytes = Engine::strict_ruleset().dfa_memory_bytes();
+    assert!(
+        strict_bytes > default_bytes,
+        "strict ruleset ({strict_bytes}) must include contextual AC DFA over default ({default_bytes})"
+    );
+
+    // 2. Adding distinct prefixes increases dfa_memory_bytes() via primary AC DFA memory.
+    let tail_alphabet: Vec<u8> = (b'b'..=b'v').chain(b'B'..=b'W').collect();
+    let make_prefix = |rule_idx: usize, slot: usize, len: usize| -> Vec<u8> {
+        let r0 = b'a' + (rule_idx / 16) as u8;
+        let r1 = b'a' + (rule_idx % 16) as u8;
+        let s0 = b'a' + slot as u8;
+        let mut p = Vec::with_capacity(len);
+        p.extend_from_slice(&[b'q', r0, r1, b'_', s0, b'_']);
+        for k in 0..(len - 6) {
+            let idx = (rule_idx * 17 + slot * 31 + k * 7 + k * k) % tail_alphabet.len();
+            p.push(tail_alphabet[idx]);
+        }
+        p
+    };
+
+    let one_pfx = EngineBuilder::empty()
+        .add_custom_rule(CustomRuleSpec {
+            name: "OnePfx".to_string(),
+            prefixes: vec![make_prefix(0, 0, 24)],
+            pattern: "qaa_[a-p]_[b-vB-W]{18}[0-9]{4}".to_string(),
+            max_len: 32,
+            boundary: BoundaryMode::Identifier,
+        })
+        .expect("one")
+        .build()
+        .expect("build one");
+
+    let sixteen_pfx = EngineBuilder::empty()
+        .add_custom_rule(CustomRuleSpec {
+            name: "SixteenPfx".to_string(),
+            prefixes: (0..16).map(|s| make_prefix(0, s, 24)).collect(),
+            pattern: "qaa_[a-p]_[b-vB-W]{18}[0-9]{4}".to_string(),
+            max_len: 32,
+            boundary: BoundaryMode::Identifier,
+        })
+        .expect("sixteen")
+        .build()
+        .expect("build sixteen");
+    assert!(
+        sixteen_pfx.dfa_memory_bytes() > one_pfx.dfa_memory_bytes(),
+        "16-prefix engine ({}) must report larger DFA memory than 1-prefix engine ({})",
+        sixteen_pfx.dfa_memory_bytes(),
+        one_pfx.dfa_memory_bytes()
+    );
+
+    // 3. Maximal config (64 custom rules x 16 distinct 32-byte prefixes + 64 contextual keys)
+    //    must fail closed with TotalDfaBudgetExceeded under default 4 MiB CompileLimits
+    //    because Aho-Corasick prefilter DFA memory is accounted for.
+    let mut ctx_keys = Vec::with_capacity(64);
+    for i in 0..64 {
+        let k0 = (b'a' + (i / 8) as u8) as char;
+        let k1 = (b'a' + (i % 8) as u8) as char;
+        ctx_keys.push(format!("zzk_{k0}{k1}").into_bytes());
+    }
+    let ctx_cfg = ContextConfig {
+        keys: ctx_keys,
+        ..ContextConfig::default()
+    };
+
+    let mut builder = Engine::builder().with_context_config(ctx_cfg);
+    for r in 0..64 {
+        let r0 = (b'a' + (r / 16) as u8) as char;
+        let r1 = (b'a' + (r % 16) as u8) as char;
+        builder = builder
+            .add_custom_rule(CustomRuleSpec {
+                name: format!("MaxRule{r:02}"),
+                prefixes: (0..16).map(|s| make_prefix(r, s, 32)).collect(),
+                pattern: format!("q{r0}{r1}_[a-p]_[b-vB-W]{{26}}[0-9]{{4}}"),
+                max_len: 40,
+                boundary: BoundaryMode::Identifier,
+            })
+            .expect("valid custom spec");
+    }
+    let err = builder.build().unwrap_err();
+    assert!(
+        matches!(
+            err,
+            CompileError::TotalDfaBudgetExceeded { total, max }
+                if total > max && max == CompileLimits::default().max_total_dfa_bytes
+        ),
+        "expected TotalDfaBudgetExceeded under default 4 MiB limit, got {err:?}"
+    );
+}
+
+#[test]
 fn custom_rule_flood_across_all_boundary_modes_stays_strictly_linear() {
     struct FloodCase {
         name: &'static str,

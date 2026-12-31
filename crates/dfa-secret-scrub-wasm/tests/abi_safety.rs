@@ -293,3 +293,101 @@ fn engine_dfa_budget_held_until_last_scrubber_freed_and_reclaimed_afterward() {
     );
     engine_free(eh_after);
 }
+
+#[test]
+fn prefilter_heavy_engines_respect_global_16mib_dfa_budget() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    let tail_alphabet: Vec<u8> = (b'b'..=b'v').chain(b'B'..=b'W').collect();
+    let make_prefix = |rule_idx: usize, slot: usize, len: usize| -> String {
+        let r0 = b'a' + (rule_idx / 16) as u8;
+        let r1 = b'a' + (rule_idx % 16) as u8;
+        let s0 = b'a' + slot as u8;
+        let mut p = Vec::with_capacity(len);
+        p.extend_from_slice(&[b'q', r0, r1, b'_', s0, b'_']);
+        for k in 0..(len - 6) {
+            let idx = (rule_idx * 17 + slot * 31 + k * 7 + k * k) % tail_alphabet.len();
+            p.push(tail_alphabet[idx]);
+        }
+        String::from_utf8(p).expect("ascii prefix")
+    };
+
+    let build_cfg = |num_rules: usize, pfx_len: usize| -> String {
+        let tail_len = pfx_len - 6;
+        let mut specs = Vec::with_capacity(num_rules);
+        for r in 0..num_rules {
+            let r0 = (b'a' + (r / 16) as u8) as char;
+            let r1 = (b'a' + (r % 16) as u8) as char;
+            let pfxs: Vec<String> = (0..16)
+                .map(|s| format!("\"{}\"", make_prefix(r, s, pfx_len)))
+                .collect();
+            specs.push(format!(
+                r#"{{"name":"Pfx{r:02}","prefixes":[{}],"pattern":"q{r0}{r1}_[a-p]_[b-vB-W]{{{tail_len}}}[0-9]{{4}}","maxLen":{}}}"#,
+                pfxs.join(","),
+                pfx_len + 8
+            ));
+        }
+        format!(
+            r#"{{"includeDefaults":false,"customRules":[{}]}}"#,
+            specs.join(",")
+        )
+    };
+
+    // 1. Maximal 64 rules x 16 distinct 32-byte prefixes fails per-engine 4 MiB budget immediately.
+    let max_cfg = build_cfg(64, 32);
+    let (mp, ml) = write_guest(max_cfg.as_bytes());
+    assert_eq!(
+        engine_compile(mp, ml),
+        0,
+        "maximal prefilter config must exceed per-engine 4 MiB DFA budget"
+    );
+    let max_err = read_last_error();
+    assert!(
+        max_err.contains("budget") || max_err.contains("4194304"),
+        "expected per-engine DFA budget error, got {max_err:?}"
+    );
+    dealloc(mp, ml);
+
+    // 2. Sub-4 MiB prefilter-heavy config (~2-3 MiB AC DFA, tiny ~40 KiB rule DFAs) compiles once,
+    //    then repeated engine_compile calls MUST hit the global 16 MiB cap well before 64 engines.
+    let sub_cfg = build_cfg(24, 24);
+    let (sp, sl) = write_guest(sub_cfg.as_bytes());
+    let mut engines = Vec::new();
+    let mut cap_err = String::new();
+    for _ in 0..64 {
+        let eh = engine_compile(sp, sl);
+        if eh == 0 {
+            cap_err = read_last_error();
+            break;
+        }
+        engines.push(eh);
+    }
+    assert!(
+        !engines.is_empty(),
+        "first sub-4 MiB prefilter-heavy engine must compile (got {cap_err:?})"
+    );
+    assert!(
+        engines.len() < 16,
+        "prefilter-heavy engines must hit global 16 MiB cap strictly below 16 engines (compiled {})",
+        engines.len()
+    );
+    assert!(
+        cap_err.contains("16777216") || cap_err.contains("budget"),
+        "expected global 16 MiB DFA budget error, got {cap_err:?}"
+    );
+
+    for eh in engines {
+        engine_free(eh);
+    }
+
+    // Reclaimed budget allows compiling again cleanly.
+    let eh_retry = engine_compile(sp, sl);
+    dealloc(sp, sl);
+    assert_ne!(
+        eh_retry,
+        0,
+        "budget must be reclaimed after engine_free: {}",
+        read_last_error()
+    );
+    engine_free(eh_retry);
+}

@@ -7,8 +7,8 @@ use std::io::{self, Write};
 use std::sync::Arc;
 
 use crate::context::{
-    eval_context_candidate, resume_context_candidate, ActiveContextSuppression, ContextEval,
-    PendingContext, SuppressionStep,
+    eval_context_candidate, resume_context_candidate, ActiveContextSuppression,
+    ActiveContextWhitespace, ContextEval, PendingContext, SuppressionStep, WhitespaceStep,
 };
 use crate::crypto::{zeroize_bytes, HmacSha256State};
 use crate::redact::RedactionPolicy;
@@ -79,6 +79,10 @@ enum WindowOutcome {
         consumed: usize,
         suppression: Box<ActiveContextSuppression>,
     },
+    BeginWhitespace {
+        consumed: usize,
+        whitespace: ActiveContextWhitespace,
+    },
 }
 
 struct BestMatch {
@@ -95,6 +99,10 @@ enum BatchOutcome {
         redact_start: usize,
         consumed_to: usize,
         suppression: Box<ActiveContextSuppression>,
+    },
+    BeginWhitespace {
+        consumed_to: usize,
+        whitespace: ActiveContextWhitespace,
     },
     NeedMore(PendingWork),
     NoMatch,
@@ -167,6 +175,13 @@ fn eval_candidate_batch(
                         consumed_to,
                         suppression,
                     },
+                    ContextEval::BeginWhitespace {
+                        consumed_to,
+                        whitespace,
+                    } => BatchOutcome::BeginWhitespace {
+                        consumed_to,
+                        whitespace,
+                    },
                     ContextEval::NeedMoreBytes(p) => {
                         BatchOutcome::NeedMore(PendingWork::Context(p))
                     }
@@ -181,6 +196,7 @@ fn eval_candidate_batch(
     // and select the longest-safe coverage when multiple match.
     let mut best: Option<BestMatch> = None;
     let mut best_sup: Option<(usize, usize, Box<ActiveContextSuppression>)> = None;
+    let mut best_ws: Option<(usize, ActiveContextWhitespace)> = None;
 
     for slot in batch.items.iter().take(batch.len) {
         let Some(cand) = *slot else {
@@ -232,6 +248,12 @@ fn eval_candidate_batch(
                     } => {
                         best_sup = Some((redact_start, consumed_to, suppression));
                     }
+                    ContextEval::BeginWhitespace {
+                        consumed_to,
+                        whitespace,
+                    } => {
+                        best_ws = Some((consumed_to, whitespace));
+                    }
                     ContextEval::Match {
                         redact_start,
                         end,
@@ -262,10 +284,16 @@ fn eval_candidate_batch(
             suppression,
         };
     }
-    match best {
-        Some(m) => BatchOutcome::Match(m),
-        None => BatchOutcome::NoMatch,
+    if let Some(m) = best {
+        return BatchOutcome::Match(m);
     }
+    if let Some((consumed_to, whitespace)) = best_ws {
+        return BatchOutcome::BeginWhitespace {
+            consumed_to,
+            whitespace,
+        };
+    }
+    BatchOutcome::NoMatch
 }
 
 /// Resolves all provably decided bytes in `window`, invoking `sink.on_plain` for safe
@@ -372,8 +400,20 @@ fn process_window<S: StreamSink>(
                             suppression,
                         });
                     }
+                    ContextEval::BeginWhitespace {
+                        consumed_to,
+                        whitespace,
+                    } => {
+                        if consumed_to > emitted {
+                            sink.on_plain(&window[emitted..consumed_to])?;
+                        }
+                        return Ok(WindowOutcome::BeginWhitespace {
+                            consumed: consumed_to,
+                            whitespace,
+                        });
+                    }
                     ContextEval::NoMatch => {
-                        pos = 1;
+                        pos = if p.detached { 0 } else { 1 };
                     }
                     ContextEval::NeedMoreBytes(next_pending) => {
                         debug_assert!(!is_eof);
@@ -483,6 +523,20 @@ fn process_window<S: StreamSink>(
                     suppression,
                 });
             }
+            BatchOutcome::BeginWhitespace {
+                consumed_to,
+                whitespace,
+            } => {
+                if consumed_to > emitted {
+                    if let Err(err) = sink.on_plain(&window[emitted..consumed_to]) {
+                        break Err(err);
+                    }
+                }
+                break Ok(WindowOutcome::BeginWhitespace {
+                    consumed: consumed_to,
+                    whitespace,
+                });
+            }
             BatchOutcome::NoMatch => {
                 pos = cand + 1;
             }
@@ -513,6 +567,7 @@ pub(crate) fn run_slice<S: StreamSink>(
     };
     let mut cursor = 0usize;
     let mut prev2 = [None, None];
+    let mut pending: Option<PendingWork> = None;
 
     while cursor < input.len() {
         let window = &input[cursor..];
@@ -521,7 +576,7 @@ pub(crate) fn run_slice<S: StreamSink>(
             window,
             cursor as u64,
             prev2,
-            None,
+            pending.take(),
             true,
             &mut metrics,
             sink,
@@ -529,6 +584,32 @@ pub(crate) fn run_slice<S: StreamSink>(
             WindowOutcome::Resolved { consumed, .. } => {
                 prev2 = advance_prev2(prev2, window, consumed);
                 cursor += consumed;
+            }
+            WindowOutcome::BeginWhitespace {
+                consumed,
+                mut whitespace,
+            } => {
+                let rest = &window[consumed..];
+                match whitespace.consume(rest) {
+                    WhitespaceStep::Continue => {
+                        if !rest.is_empty() {
+                            sink.on_plain(rest)?;
+                        }
+                        prev2 = whitespace.last2;
+                        cursor = input.len();
+                    }
+                    WhitespaceStep::Done {
+                        consumed: ws_c,
+                        next_pending,
+                    } => {
+                        if ws_c > 0 {
+                            sink.on_plain(&rest[..ws_c])?;
+                        }
+                        prev2 = whitespace.last2;
+                        pending = next_pending.map(PendingWork::Context);
+                        cursor += consumed + ws_c;
+                    }
+                }
             }
             WindowOutcome::BeginSuppression {
                 consumed,
@@ -582,6 +663,7 @@ struct StreamCore {
     prev2: [Option<u8>; 2],
     pending: Option<PendingWork>,
     suppression: Option<Box<ActiveContextSuppression>>,
+    whitespace: Option<ActiveContextWhitespace>,
     metrics: StreamMetrics,
 }
 
@@ -594,6 +676,7 @@ impl StreamCore {
             prev2: [None, None],
             pending: None,
             suppression: None,
+            whitespace: None,
             metrics: StreamMetrics::default(),
         }
     }
@@ -603,12 +686,12 @@ impl StreamCore {
         self.buf.clear();
         self.pending = None;
         self.suppression = None;
+        self.whitespace = None;
     }
 
     fn finish_suppression<S: StreamSink>(
         &mut self,
         mut sup: Box<ActiveContextSuppression>,
-        pending_quote_byte: bool,
         sink: &mut S,
     ) -> Result<(), S::Error> {
         let digest = sup.finalize_digest();
@@ -622,14 +705,8 @@ impl StreamCore {
         sink.on_suppressed_finding(finding, RuleKind::ContextualField.as_str(), ctx_key, digest)?;
         self.metrics.findings_count += 1;
         self.metrics.bytes_redacted += sup.bytes_suppressed;
-        if pending_quote_byte {
-            sink.on_plain(b"\"")?;
-            self.prev2 = [sup.last2[1], Some(b'"')];
-            self.base_offset = end_offset + 1;
-        } else {
-            self.prev2 = sup.last2;
-            self.base_offset = end_offset;
-        }
+        self.prev2 = sup.last2;
+        self.base_offset = end_offset;
         Ok(())
     }
 
@@ -654,7 +731,42 @@ impl StreamCore {
                         consumed,
                         pending_quote_byte,
                     } => {
-                        self.finish_suppression(sup, pending_quote_byte, sink)?;
+                        self.finish_suppression(sup, sink)?;
+                        if pending_quote_byte {
+                            // Re-queue the deferred quote byte into `self.buf` so it is
+                            // scanned identically to slice mode (covering custom prefixes
+                            // that start with `"`).
+                            debug_assert!(self.buf.is_empty());
+                            self.buf.push(b'"');
+                            self.metrics.peak_holdback_bytes =
+                                self.metrics.peak_holdback_bytes.max(self.buf.len());
+                        }
+                        chunk = &chunk[consumed..];
+                    }
+                }
+            }
+
+            if let Some(mut ws) = self.whitespace.take() {
+                match ws.consume(chunk) {
+                    WhitespaceStep::Continue => {
+                        if !chunk.is_empty() {
+                            sink.on_plain(chunk)?;
+                        }
+                        self.prev2 = ws.last2;
+                        self.base_offset = ws.offset;
+                        self.whitespace = Some(ws);
+                        return Ok(());
+                    }
+                    WhitespaceStep::Done {
+                        consumed,
+                        next_pending,
+                    } => {
+                        if consumed > 0 {
+                            sink.on_plain(&chunk[..consumed])?;
+                        }
+                        self.prev2 = ws.last2;
+                        self.base_offset = ws.offset;
+                        self.pending = next_pending.map(PendingWork::Context);
                         chunk = &chunk[consumed..];
                     }
                 }
@@ -698,6 +810,51 @@ impl StreamCore {
                         }
                         continue;
                     }
+                    WindowOutcome::BeginWhitespace {
+                        consumed,
+                        mut whitespace,
+                    } => {
+                        let rest = &self.buf[consumed..];
+                        match whitespace.consume(rest) {
+                            WhitespaceStep::Continue => {
+                                if !rest.is_empty() {
+                                    sink.on_plain(rest)?;
+                                }
+                                self.prev2 = whitespace.last2;
+                                self.base_offset = whitespace.offset;
+                                zeroize_bytes(&mut self.buf);
+                                self.buf.clear();
+                                self.pending = None;
+                                self.whitespace = Some(whitespace);
+                                chunk = &chunk[take..];
+                                if chunk.is_empty() {
+                                    return Ok(());
+                                }
+                                continue;
+                            }
+                            WhitespaceStep::Done {
+                                consumed: ws_c,
+                                next_pending,
+                            } => {
+                                if ws_c > 0 {
+                                    sink.on_plain(&rest[..ws_c])?;
+                                }
+                                self.prev2 = whitespace.last2;
+                                self.base_offset = whitespace.offset;
+                                let total_c = consumed + ws_c;
+                                if total_c >= old_len && take < chunk.len() {
+                                    self.buf.clear();
+                                    self.pending = next_pending.map(PendingWork::Context);
+                                    chunk = &chunk[total_c - old_len..];
+                                    continue;
+                                }
+                                self.buf.drain(..total_c);
+                                self.pending = next_pending.map(PendingWork::Context);
+                                chunk = &chunk[take..];
+                                continue;
+                            }
+                        }
+                    }
                     WindowOutcome::BeginSuppression {
                         consumed,
                         mut suppression,
@@ -717,7 +874,8 @@ impl StreamCore {
                             consumed: sup_c,
                             pending_quote_byte,
                         } => {
-                            self.finish_suppression(suppression, pending_quote_byte, sink)?;
+                            debug_assert!(!pending_quote_byte);
+                            self.finish_suppression(suppression, sink)?;
                             let total_c = consumed + sup_c;
                             if total_c >= old_len && take < chunk.len() {
                                 self.buf.clear();
@@ -739,13 +897,12 @@ impl StreamCore {
             }
 
             debug_assert!(self.buf.is_empty());
-            debug_assert!(self.pending.is_none());
             match process_window(
                 &self.rules,
                 chunk,
                 self.base_offset,
                 self.prev2,
-                None,
+                self.pending.take(),
                 false,
                 &mut self.metrics,
                 sink,
@@ -760,6 +917,16 @@ impl StreamCore {
                         self.metrics.peak_holdback_bytes.max(self.buf.len());
                     self.pending = pending;
                     return Ok(());
+                }
+                WindowOutcome::BeginWhitespace {
+                    consumed,
+                    whitespace,
+                } => {
+                    self.prev2 = whitespace.last2;
+                    self.base_offset = whitespace.offset;
+                    self.whitespace = Some(whitespace);
+                    chunk = &chunk[consumed..];
+                    continue;
                 }
                 WindowOutcome::BeginSuppression {
                     consumed,
@@ -777,7 +944,17 @@ impl StreamCore {
         loop {
             if let Some(mut sup) = self.suppression.take() {
                 let pq = sup.take_pending_quote_at_eof();
-                self.finish_suppression(sup, pq, sink)?;
+                self.finish_suppression(sup, sink)?;
+                if pq {
+                    debug_assert!(self.buf.is_empty());
+                    self.buf.push(b'"');
+                    self.metrics.peak_holdback_bytes =
+                        self.metrics.peak_holdback_bytes.max(self.buf.len());
+                }
+            }
+            if let Some(ws) = self.whitespace.take() {
+                self.prev2 = ws.last2;
+                self.base_offset = ws.offset;
             }
 
             if self.buf.is_empty() {
@@ -800,6 +977,36 @@ impl StreamCore {
                     zeroize_bytes(&mut self.buf);
                     self.buf.clear();
                 }
+                WindowOutcome::BeginWhitespace {
+                    consumed,
+                    mut whitespace,
+                } => {
+                    let rest = &self.buf[consumed..];
+                    match whitespace.consume(rest) {
+                        WhitespaceStep::Continue => {
+                            if !rest.is_empty() {
+                                sink.on_plain(rest)?;
+                            }
+                            self.prev2 = whitespace.last2;
+                            self.base_offset = whitespace.offset;
+                            zeroize_bytes(&mut self.buf);
+                            self.buf.clear();
+                            self.whitespace = Some(whitespace);
+                        }
+                        WhitespaceStep::Done {
+                            consumed: ws_c,
+                            next_pending,
+                        } => {
+                            if ws_c > 0 {
+                                sink.on_plain(&rest[..ws_c])?;
+                            }
+                            self.prev2 = whitespace.last2;
+                            self.base_offset = whitespace.offset;
+                            self.pending = next_pending.map(PendingWork::Context);
+                            self.buf.drain(..consumed + ws_c);
+                        }
+                    }
+                }
                 WindowOutcome::BeginSuppression {
                     consumed,
                     mut suppression,
@@ -813,7 +1020,8 @@ impl StreamCore {
                         consumed: sup_c,
                         pending_quote_byte,
                     } => {
-                        self.finish_suppression(suppression, pending_quote_byte, sink)?;
+                        debug_assert!(!pending_quote_byte);
+                        self.finish_suppression(suppression, sink)?;
                         self.buf.drain(..consumed + sup_c);
                     }
                 },

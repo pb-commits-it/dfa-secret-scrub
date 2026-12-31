@@ -394,6 +394,16 @@ impl CompiledRuleset {
             }
         }
 
+        if let Some(ctx) = &context {
+            total_dfa_bytes = total_dfa_bytes.saturating_add(ctx.ac.memory_usage());
+            if total_dfa_bytes > max_total_dfa_bytes {
+                return Err(CompileError::TotalDfaBudgetExceeded {
+                    total: total_dfa_bytes,
+                    max: max_total_dfa_bytes,
+                });
+            }
+        }
+
         let mut patterns: Vec<Vec<u8>> = Vec::new();
         let mut ac_meta: Vec<AcPatternMeta> = Vec::new();
         let mut max_prefix_len = 1usize;
@@ -458,14 +468,20 @@ impl CompiledRuleset {
         let ac = if patterns.is_empty() {
             None
         } else {
-            Some(
-                AhoCorasickBuilder::new()
-                    .kind(Some(AhoCorasickKind::DFA))
-                    .match_kind(AcMatchKind::LeftmostFirst)
-                    .prefilter(true)
-                    .build(&patterns)
-                    .expect("validated Aho-Corasick prefilter must compile"),
-            )
+            let built = AhoCorasickBuilder::new()
+                .kind(Some(AhoCorasickKind::DFA))
+                .match_kind(AcMatchKind::LeftmostFirst)
+                .prefilter(true)
+                .build(&patterns)
+                .expect("validated Aho-Corasick prefilter must compile");
+            total_dfa_bytes = total_dfa_bytes.saturating_add(built.memory_usage());
+            if total_dfa_bytes > max_total_dfa_bytes {
+                return Err(CompileError::TotalDfaBudgetExceeded {
+                    total: total_dfa_bytes,
+                    max: max_total_dfa_bytes,
+                });
+            }
+            Some(built)
         };
 
         let card_enabled = builtin_rule_idx[7].is_some();

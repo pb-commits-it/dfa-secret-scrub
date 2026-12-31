@@ -203,7 +203,7 @@ impl Engine {
     }
 
     /// Returns total compiled dense DFA memory consumption in bytes across all
-    /// rules enabled in this engine.
+    /// enabled rule DFAs and Aho-Corasick prefilter DFAs in this engine.
     pub fn dfa_memory_bytes(&self) -> usize {
         self.inner.total_dfa_bytes
     }

@@ -26,9 +26,8 @@ pub const MIN_CONTEXT_VALUE_LEN: usize = 1;
 /// Maximum valid `min_value_len` setting.
 pub const MAX_CONTEXT_VALUE_LEN: usize = 64;
 
-const MAX_SEPARATOR_WS: usize = 8;
+const MAX_SEPARATOR_WS: usize = 64;
 const MAX_PEM_LABEL_LEN: usize = 48;
-const MAX_PEM_ARMOR_WS: usize = 32;
 const PEM_BEGIN_PREFIX: &[u8] = b"-----BEGIN ";
 const PEM_DASHES: &[u8] = b"-----";
 
@@ -212,6 +211,16 @@ pub(crate) enum ValueSyntax {
     AuthHeaderLine,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PemMode {
+    /// Complete `-----BEGIN <label>-----` armor seen; consuming optional horizontal
+    /// whitespace (`' '` / `'\t'`) until raw CR/LF promotes to `Multiline` or any
+    /// other byte settles to `SingleLine`.
+    AwaitingArmorEol,
+    Multiline,
+    SingleLine,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum SuppressionKind {
     JsonString,
@@ -219,12 +228,125 @@ pub(crate) enum SuppressionKind {
     UnquotedKv,
     QueryValue,
     AuthHeaderLine,
-    PemBlock {
-        multiline: bool,
-        quote: Option<u8>,
-        quote_needs_follower: bool,
-        respect_escapes: bool,
+    PemBlock { syntax: ValueSyntax, mode: PemMode },
+}
+
+#[inline]
+fn pem_syntax_flags(syntax: ValueSyntax, multiline: bool) -> (Option<u8>, bool, bool) {
+    match syntax {
+        ValueSyntax::JsonString => (Some(b'"'), false, true),
+        ValueSyntax::QuotedKv(q) => (Some(q), false, true),
+        ValueSyntax::UnquotedKv | ValueSyntax::QueryValue | ValueSyntax::AuthHeaderLine => {
+            if multiline {
+                (None, false, false)
+            } else {
+                (Some(b'"'), true, true)
+            }
+        }
+    }
+}
+
+/// Fixed `O(1)`-memory state machine skipping arbitrary horizontal separator
+/// whitespace (`' '` / `'\t'`) after a validated KV or HTTP header `=` / `:`
+/// separator without growing the streaming holdback buffer.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ActiveContextWhitespace {
+    pub(crate) key_id: usize,
+    pub(crate) is_auth_header: bool,
+    pub(crate) offset: u64,
+    pub(crate) last2: [Option<u8>; 2],
+}
+
+pub(crate) enum WhitespaceStep {
+    /// All bytes of `input` were horizontal whitespace and should be emitted as plain.
+    Continue,
+    /// Whitespace run ended after `consumed` bytes (which should be emitted as plain),
+    /// optionally transitioning to a detached contextual value scan at `input[consumed..]`.
+    Done {
+        consumed: usize,
+        next_pending: Option<PendingContext>,
     },
+}
+
+impl ActiveContextWhitespace {
+    pub(crate) fn new(
+        key_id: usize,
+        is_auth_header: bool,
+        offset: u64,
+        last2: [Option<u8>; 2],
+    ) -> Self {
+        Self {
+            key_id,
+            is_auth_header,
+            offset,
+            last2,
+        }
+    }
+
+    pub(crate) fn consume(&mut self, input: &[u8]) -> WhitespaceStep {
+        let mut i = 0usize;
+        while i < input.len() && is_horiz_ws(input[i]) {
+            i += 1;
+        }
+        if i == input.len() {
+            if i > 0 {
+                self.last2 = advance_prev2_slice(self.last2, input);
+                self.offset += i as u64;
+            }
+            return WhitespaceStep::Continue;
+        }
+
+        let b = input[i];
+        if b == b'\r' || b == b'\n' {
+            if i > 0 {
+                self.last2 = advance_prev2_slice(self.last2, &input[..i]);
+                self.offset += i as u64;
+            }
+            return WhitespaceStep::Done {
+                consumed: i,
+                next_pending: None,
+            };
+        }
+
+        if self.is_auth_header {
+            if i > 0 {
+                self.last2 = advance_prev2_slice(self.last2, &input[..i]);
+                self.offset += i as u64;
+            }
+            return WhitespaceStep::Done {
+                consumed: i,
+                next_pending: Some(PendingContext::after_header(
+                    self.key_id,
+                    ValueSyntax::AuthHeaderLine,
+                )),
+            };
+        }
+
+        if b == b'"' || b == b'\'' {
+            let consumed = i + 1;
+            self.last2 = advance_prev2_slice(self.last2, &input[..consumed]);
+            self.offset += consumed as u64;
+            return WhitespaceStep::Done {
+                consumed,
+                next_pending: Some(PendingContext::after_header(
+                    self.key_id,
+                    ValueSyntax::QuotedKv(b),
+                )),
+            };
+        }
+
+        if i > 0 {
+            self.last2 = advance_prev2_slice(self.last2, &input[..i]);
+            self.offset += i as u64;
+        }
+        WhitespaceStep::Done {
+            consumed: i,
+            next_pending: Some(PendingContext::after_header(
+                self.key_id,
+                ValueSyntax::UnquotedKv,
+            )),
+        }
+    }
 }
 
 /// Fixed `O(1)`-memory state machine suppressing an oversized contextual value
@@ -325,33 +447,17 @@ impl ActiveContextSuppression {
 
     pub(crate) fn new_pem(
         syntax: ValueSyntax,
-        multiline: bool,
+        mode: PemMode,
         label: Option<&[u8]>,
         key_id: usize,
         start_offset: u64,
         initial_bytes: &[u8],
         prev2_at_val_start: [Option<u8>; 2],
     ) -> Self {
-        let (quote, quote_needs_follower, respect_escapes) = match syntax {
-            ValueSyntax::JsonString => (Some(b'"'), false, true),
-            ValueSyntax::QuotedKv(q) => (Some(q), false, true),
-            ValueSyntax::UnquotedKv | ValueSyntax::QueryValue | ValueSyntax::AuthHeaderLine => {
-                if multiline {
-                    (None, false, false)
-                } else {
-                    (Some(b'"'), true, true)
-                }
-            }
-        };
         let (end_target, end_lps, end_target_len) = Self::build_kmp(label);
         let last2 = advance_prev2_slice(prev2_at_val_start, initial_bytes);
         Self {
-            kind: SuppressionKind::PemBlock {
-                multiline,
-                quote,
-                quote_needs_follower,
-                respect_escapes,
-            },
+            kind: SuppressionKind::PemBlock { syntax, mode },
             key_id,
             start_offset,
             bytes_suppressed: initial_bytes.len() as u64,
@@ -546,12 +652,46 @@ impl ActiveContextSuppression {
                         i += 1;
                     }
                 }
-                SuppressionKind::PemBlock {
-                    multiline,
-                    quote,
-                    quote_needs_follower,
-                    respect_escapes,
-                } => {
+                SuppressionKind::PemBlock { syntax, mode } => {
+                    let mut cur_mode = mode;
+                    if cur_mode == PemMode::AwaitingArmorEol {
+                        if is_horiz_ws(b) {
+                            self.accept_byte(b);
+                            i += 1;
+                            if self.hit_cap() {
+                                return SuppressionStep::Done {
+                                    consumed: i,
+                                    pending_quote_byte: false,
+                                };
+                            }
+                            continue;
+                        }
+                        if b == b'\r' || b == b'\n' {
+                            self.kind = SuppressionKind::PemBlock {
+                                syntax,
+                                mode: PemMode::Multiline,
+                            };
+                            self.accept_byte(b);
+                            i += 1;
+                            if self.hit_cap() {
+                                return SuppressionStep::Done {
+                                    consumed: i,
+                                    pending_quote_byte: false,
+                                };
+                            }
+                            continue;
+                        }
+                        cur_mode = PemMode::SingleLine;
+                        self.kind = SuppressionKind::PemBlock {
+                            syntax,
+                            mode: PemMode::SingleLine,
+                        };
+                    }
+
+                    let multiline = cur_mode == PemMode::Multiline;
+                    let (quote, quote_needs_follower, respect_escapes) =
+                        pem_syntax_flags(syntax, multiline);
+
                     // Single-line PEM blocks always terminate on raw CR/LF even right after `\`.
                     if !multiline && (b == b'\r' || b == b'\n') {
                         return SuppressionStep::Done {
@@ -645,12 +785,29 @@ impl ActiveContextSuppression {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PendingContext {
     pub(crate) key_id: usize,
+    /// When `true`, the contextual key and separator were already emitted prior to
+    /// `window[0]`, so `window[0]` itself is `val_start` and a `NoMatch` must resume
+    /// scanning at `pos = 0` rather than skipping `window[0]`.
+    pub(crate) detached: bool,
     state: ContextScanState,
+}
+
+impl PendingContext {
+    pub(crate) fn after_header(key_id: usize, syntax: ValueSyntax) -> Self {
+        Self {
+            key_id,
+            detached: true,
+            state: ContextScanState::AfterHeader { syntax },
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
 enum ContextScanState {
     ParsingHeader,
+    AfterHeader {
+        syntax: ValueSyntax,
+    },
     ScanningValue {
         syntax: ValueSyntax,
         /// Offset of `val_start` relative to `cand`.
@@ -673,6 +830,10 @@ pub(crate) enum ContextEval {
         redact_start: usize,
         consumed_to: usize,
         suppression: Box<ActiveContextSuppression>,
+    },
+    BeginWhitespace {
+        consumed_to: usize,
+        whitespace: ActiveContextWhitespace,
     },
     NoMatch,
     NeedMoreBytes(PendingContext),
@@ -746,6 +907,10 @@ enum HeaderParse {
         syntax: ValueSyntax,
         val_start: usize,
     },
+    SkipWhitespace {
+        consumed_to: usize,
+        is_auth_header: bool,
+    },
     NeedMore,
     NoMatch,
 }
@@ -781,64 +946,7 @@ fn parse_context_header(
             None | Some(b'{') | Some(b',') | Some(b' ') | Some(b'\t') | Some(b'\r') | Some(b'\n')
         )
     {
-        let mut p = key_end;
-        match window.get(p) {
-            None => {
-                return if is_eof {
-                    HeaderParse::NoMatch
-                } else {
-                    HeaderParse::NeedMore
-                }
-            }
-            Some(b'"') => p += 1,
-            Some(_) => return HeaderParse::NoMatch,
-        }
-        let mut ws1 = 0usize;
-        while ws1 < MAX_SEPARATOR_WS {
-            match window.get(p) {
-                None => {
-                    return if is_eof {
-                        HeaderParse::NoMatch
-                    } else {
-                        HeaderParse::NeedMore
-                    }
-                }
-                Some(&b) if is_json_ws(b) => {
-                    p += 1;
-                    ws1 += 1;
-                }
-                Some(_) => break,
-            }
-        }
-        match window.get(p) {
-            None => {
-                return if is_eof {
-                    HeaderParse::NoMatch
-                } else {
-                    HeaderParse::NeedMore
-                }
-            }
-            Some(b':') => p += 1,
-            Some(_) => return HeaderParse::NoMatch,
-        }
-        let mut ws2 = 0usize;
-        while ws2 < MAX_SEPARATOR_WS {
-            match window.get(p) {
-                None => {
-                    return if is_eof {
-                        HeaderParse::NoMatch
-                    } else {
-                        HeaderParse::NeedMore
-                    }
-                }
-                Some(&b) if is_json_ws(b) => {
-                    p += 1;
-                    ws2 += 1;
-                }
-                Some(_) => break,
-            }
-        }
-        match window.get(p) {
+        match window.get(key_end) {
             None => {
                 return if is_eof {
                     HeaderParse::NoMatch
@@ -847,12 +955,75 @@ fn parse_context_header(
                 }
             }
             Some(b'"') => {
-                return HeaderParse::Ready {
-                    syntax: ValueSyntax::JsonString,
-                    val_start: p + 1,
-                };
+                let mut p = key_end + 1;
+                let mut ws1 = 0usize;
+                while ws1 < MAX_SEPARATOR_WS {
+                    match window.get(p) {
+                        None => {
+                            return if is_eof {
+                                HeaderParse::NoMatch
+                            } else {
+                                HeaderParse::NeedMore
+                            }
+                        }
+                        Some(&b) if is_json_ws(b) => {
+                            p += 1;
+                            ws1 += 1;
+                        }
+                        Some(_) => break,
+                    }
+                }
+                match window.get(p) {
+                    None => {
+                        return if is_eof {
+                            HeaderParse::NoMatch
+                        } else {
+                            HeaderParse::NeedMore
+                        }
+                    }
+                    Some(b':') => p += 1,
+                    Some(_) => return HeaderParse::NoMatch,
+                }
+                let mut ws2 = 0usize;
+                while ws2 < MAX_SEPARATOR_WS {
+                    match window.get(p) {
+                        None => {
+                            return if is_eof {
+                                HeaderParse::NoMatch
+                            } else {
+                                HeaderParse::NeedMore
+                            }
+                        }
+                        Some(&b) if is_json_ws(b) => {
+                            p += 1;
+                            ws2 += 1;
+                        }
+                        Some(_) => break,
+                    }
+                }
+                match window.get(p) {
+                    None => {
+                        return if is_eof {
+                            HeaderParse::NoMatch
+                        } else {
+                            HeaderParse::NeedMore
+                        }
+                    }
+                    Some(b'"') => {
+                        return HeaderParse::Ready {
+                            syntax: ValueSyntax::JsonString,
+                            val_start: p + 1,
+                        };
+                    }
+                    Some(_) => return HeaderParse::NoMatch,
+                }
             }
-            Some(_) => return HeaderParse::NoMatch,
+            Some(_) => {
+                // Not a closing JSON key quote; fall through to KV/header matching so
+                // embedded secrets inside quoted strings (e.g. `{"msg": "password=..."}`,
+                // `{"hdr": "Authorization: Bearer ..."}`, or `"password=..."` at start
+                // of input) are still redacted.
+            }
         }
     }
 
@@ -924,6 +1095,12 @@ fn parse_context_header(
             Some(_) => break,
         }
     }
+    if ws == MAX_SEPARATOR_WS {
+        return HeaderParse::SkipWhitespace {
+            consumed_to: p,
+            is_auth_header: key.is_auth_header,
+        };
+    }
 
     let first = match window.get(p) {
         None => {
@@ -960,7 +1137,7 @@ enum PemProbe<'a> {
     NotPem,
     NeedMore,
     Begin {
-        multiline: bool,
+        mode: PemMode,
         label: Option<&'a [u8]>,
         consumed_to: usize,
     },
@@ -987,60 +1164,21 @@ fn probe_pem_begin(window: &[u8], val_start: usize, is_eof: bool) -> PemProbe<'_
             if j == label_start {
                 // Empty label `-----BEGIN -----` is not a valid multi-line armor line.
                 return PemProbe::Begin {
-                    multiline: false,
+                    mode: PemMode::SingleLine,
                     label: None,
                     consumed_to: label_start,
                 };
             }
             let label = &window[label_start..j];
             let after_dashes = j + PEM_DASHES.len();
-            let mut p = after_dashes;
-            let mut ws = 0usize;
-            while ws < MAX_PEM_ARMOR_WS {
-                match window.get(p) {
-                    None => {
-                        if !is_eof {
-                            return PemProbe::NeedMore;
-                        }
-                        return PemProbe::Begin {
-                            multiline: false,
-                            label: Some(label),
-                            consumed_to: after_dashes,
-                        };
-                    }
-                    Some(&b) if is_horiz_ws(b) => {
-                        p += 1;
-                        ws += 1;
-                    }
-                    Some(_) => break,
-                }
-            }
-            match window.get(p) {
-                None => {
-                    if !is_eof {
-                        return PemProbe::NeedMore;
-                    }
-                    return PemProbe::Begin {
-                        multiline: false,
-                        label: Some(label),
-                        consumed_to: after_dashes,
-                    };
-                }
-                Some(&b) if b == b'\r' || b == b'\n' => {
-                    return PemProbe::Begin {
-                        multiline: true,
-                        label: Some(label),
-                        consumed_to: p + 1,
-                    };
-                }
-                Some(_) => {
-                    return PemProbe::Begin {
-                        multiline: false,
-                        label: Some(label),
-                        consumed_to: after_dashes,
-                    };
-                }
-            }
+            // Stream any length of trailing horizontal whitespace in O(1) inside
+            // `ActiveContextSuppression` until raw CR/LF promotes to multi-line or
+            // another byte settles to single-line.
+            return PemProbe::Begin {
+                mode: PemMode::AwaitingArmorEol,
+                label: Some(label),
+                consumed_to: after_dashes,
+            };
         }
 
         if window.len() < j + PEM_DASHES.len() && PEM_DASHES.starts_with(&window[j..]) && !is_eof {
@@ -1049,7 +1187,7 @@ fn probe_pem_begin(window: &[u8], val_start: usize, is_eof: bool) -> PemProbe<'_
 
         if j >= max_label_end {
             return PemProbe::Begin {
-                multiline: false,
+                mode: PemMode::SingleLine,
                 label: None,
                 consumed_to: label_start,
             };
@@ -1061,7 +1199,7 @@ fn probe_pem_begin(window: &[u8], val_start: usize, is_eof: bool) -> PemProbe<'_
                     return PemProbe::NeedMore;
                 }
                 return PemProbe::Begin {
-                    multiline: false,
+                    mode: PemMode::SingleLine,
                     label: None,
                     consumed_to: label_start,
                 };
@@ -1071,7 +1209,7 @@ fn probe_pem_begin(window: &[u8], val_start: usize, is_eof: bool) -> PemProbe<'_
             }
             Some(_) => {
                 return PemProbe::Begin {
-                    multiline: false,
+                    mode: PemMode::SingleLine,
                     label: None,
                     consumed_to: label_start,
                 };
@@ -1094,6 +1232,7 @@ pub(crate) fn eval_context_candidate(
 ) -> ContextEval {
     let pending = PendingContext {
         key_id,
+        detached: false,
         state: ContextScanState::ParsingHeader,
     };
     resume_context_candidate(
@@ -1122,14 +1261,31 @@ pub(crate) fn resume_context_candidate(
     dfa_transitions: &mut u64,
 ) -> ContextEval {
     let key_id = pending.key_id;
+    let detached = pending.detached;
     let (syntax, val_start, mut cursor, mut escaped) = match pending.state {
         ContextScanState::ParsingHeader => {
             let (syntax, val_start) =
                 match parse_context_header(ctx, key_id, cand, window, prev2, is_eof) {
                     HeaderParse::Ready { syntax, val_start } => (syntax, val_start),
+                    HeaderParse::SkipWhitespace {
+                        consumed_to,
+                        is_auth_header,
+                    } => {
+                        let whitespace = ActiveContextWhitespace::new(
+                            key_id,
+                            is_auth_header,
+                            base_offset + consumed_to as u64,
+                            advance_prev2_slice(prev2, &window[..consumed_to]),
+                        );
+                        return ContextEval::BeginWhitespace {
+                            consumed_to,
+                            whitespace,
+                        };
+                    }
                     HeaderParse::NeedMore => {
                         return ContextEval::NeedMoreBytes(PendingContext {
                             key_id,
+                            detached,
                             state: ContextScanState::ParsingHeader,
                         });
                     }
@@ -1141,18 +1297,19 @@ pub(crate) fn resume_context_candidate(
                 PemProbe::NeedMore => {
                     return ContextEval::NeedMoreBytes(PendingContext {
                         key_id,
+                        detached,
                         state: ContextScanState::ParsingHeader,
                     });
                 }
                 PemProbe::Begin {
-                    multiline,
+                    mode,
                     label,
                     consumed_to,
                 } => {
                     let prev2_at_val = advance_prev2_slice(prev2, &window[..val_start]);
                     let sup = ActiveContextSuppression::new_pem(
                         syntax,
-                        multiline,
+                        mode,
                         label,
                         key_id,
                         base_offset + val_start as u64,
@@ -1170,6 +1327,41 @@ pub(crate) fn resume_context_candidate(
 
             (syntax, val_start, val_start, false)
         }
+        ContextScanState::AfterHeader { syntax } => {
+            let val_start = cand;
+            match probe_pem_begin(window, val_start, is_eof) {
+                PemProbe::NeedMore => {
+                    return ContextEval::NeedMoreBytes(PendingContext {
+                        key_id,
+                        detached,
+                        state: ContextScanState::AfterHeader { syntax },
+                    });
+                }
+                PemProbe::Begin {
+                    mode,
+                    label,
+                    consumed_to,
+                } => {
+                    let prev2_at_val = advance_prev2_slice(prev2, &window[..val_start]);
+                    let sup = ActiveContextSuppression::new_pem(
+                        syntax,
+                        mode,
+                        label,
+                        key_id,
+                        base_offset + val_start as u64,
+                        &window[val_start..consumed_to],
+                        prev2_at_val,
+                    );
+                    return ContextEval::BeginSuppression {
+                        redact_start: val_start,
+                        consumed_to,
+                        suppression: Box::new(sup),
+                    };
+                }
+                PemProbe::NotPem => {}
+            }
+            (syntax, val_start, val_start, false)
+        }
         ContextScanState::ScanningValue {
             syntax,
             val_start_rel,
@@ -1183,6 +1375,7 @@ pub(crate) fn resume_context_candidate(
             if !is_eof {
                 return ContextEval::NeedMoreBytes(PendingContext {
                     key_id,
+                    detached,
                     state: ContextScanState::ScanningValue {
                         syntax,
                         val_start_rel: val_start - cand,
@@ -1248,6 +1441,7 @@ pub(crate) fn resume_context_candidate(
                         None if !is_eof => {
                             return ContextEval::NeedMoreBytes(PendingContext {
                                 key_id,
+                                detached,
                                 state: ContextScanState::ScanningValue {
                                     syntax,
                                     val_start_rel: val_start - cand,
@@ -1312,6 +1506,7 @@ pub(crate) fn resume_context_candidate(
         },
         ExactSpanMatch::NeedMore => ContextEval::NeedMoreBytes(PendingContext {
             key_id,
+            detached,
             state: ContextScanState::ScanningValue {
                 syntax,
                 val_start_rel: val_start - cand,

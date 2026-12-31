@@ -612,6 +612,280 @@ fn short_passwords_placeholders_unquoted_punctuation_non_ascii_and_kv_in_json() 
 }
 
 #[test]
+fn embedded_kv_and_headers_in_quoted_strings_redact_with_stream_parity() {
+    let engine = Engine::strict_ruleset();
+    let static_policy = RedactionPolicy::static_mask(b"[REDACTED]").expect("mask");
+    let hmac_policy = synth_hmac_policy(44);
+    let val = synth_opaque_secret(18, 701);
+
+    let json_valid_cases = [
+        (
+            format!(r#"{{"msg": "{}"}}"#, synth_kv_pair("password", "=", &val)),
+            r#"{"msg": "password=[REDACTED]"}"#,
+        ),
+        (
+            format!(
+                r#"{{"dsn": "{} host=db"}}"#,
+                synth_kv_pair("password", "=", &val)
+            ),
+            r#"{"dsn": "password=[REDACTED] host=db"}"#,
+        ),
+        (
+            format!(
+                r#"{{"a": 1, "msg": "{}"}}"#,
+                synth_kv_pair("api_key", "=", &val)
+            ),
+            r#"{"a": 1, "msg": "api_key=[REDACTED]"}"#,
+        ),
+        (
+            format!(r#"["a", "{}"]"#, synth_kv_pair("password", "=", &val)),
+            r#"["a", "password=[REDACTED]"]"#,
+        ),
+        (
+            format!(r#"["a","{}"]"#, synth_kv_pair("password", "=", &val)),
+            r#"["a","password=[REDACTED]"]"#,
+        ),
+        (
+            format!(r#"{{{}}}"#, synth_json_field("password", &val)),
+            r#"{"password": "[REDACTED]"}"#,
+        ),
+    ];
+
+    for (input, expected) in &json_valid_cases {
+        let bytes = input.as_bytes();
+        let findings = engine.scan_slice(bytes);
+        assert_eq!(findings.len(), 1, "expected 1 finding for {input}");
+        let scrubbed = engine.scrub_slice_with_policy(bytes, &static_policy);
+        assert!(
+            is_valid_json(&scrubbed),
+            "scrubbed output must remain valid JSON: {}",
+            String::from_utf8_lossy(&scrubbed)
+        );
+        assert_eq!(String::from_utf8(scrubbed).expect("utf8"), *expected);
+        assert_one_byte_parity_and_zero_bleed(&engine, bytes, &static_policy);
+        assert_one_byte_parity_and_zero_bleed(&engine, bytes, &hmac_policy);
+        for split in 1..bytes.len() {
+            let (f, out) =
+                run_stream_with_policy(&engine, bytes, &[split, bytes.len()], &hmac_policy);
+            assert_eq!(f, findings, "split {split} mismatch on {input}");
+            assert_eq!(
+                out,
+                engine.scrub_slice_with_policy(bytes, &hmac_policy),
+                "split {split} output mismatch on {input}"
+            );
+        }
+    }
+
+    let plain_and_header_cases = [
+        (
+            format!(r#"{{"hdr": "Authorization: Bearer {val}"}}"#),
+            r#"{"hdr": "Authorization: [REDACTED]"#,
+        ),
+        (
+            format!(r#"detail: "{}" end"#, synth_kv_pair("password", "=", &val)),
+            r#"detail: "password=[REDACTED]" end"#,
+        ),
+        (
+            format!(r#""{}""#, synth_kv_pair("password", "=", &val)),
+            r#""password=[REDACTED]""#,
+        ),
+    ];
+
+    for (input, expected) in &plain_and_header_cases {
+        let bytes = input.as_bytes();
+        let findings = engine.scan_slice(bytes);
+        assert_eq!(findings.len(), 1, "expected 1 finding for {input}");
+        let scrubbed = engine.scrub_slice_with_policy(bytes, &static_policy);
+        assert_eq!(String::from_utf8(scrubbed).expect("utf8"), *expected);
+        assert_one_byte_parity_and_zero_bleed(&engine, bytes, &static_policy);
+        assert_one_byte_parity_and_zero_bleed(&engine, bytes, &hmac_policy);
+    }
+
+    // JSON-only contextual mode (CLI --jsonl) must NOT redact embedded KV strings.
+    let json_only = Engine::builder()
+        .with_context_config(ContextConfig::json_only())
+        .build()
+        .expect("json_only");
+    let embedded_kv = format!(r#"{{"msg": "{}"}}"#, synth_kv_pair("password", "=", &val));
+    assert!(json_only.scan_slice(embedded_kv.as_bytes()).is_empty());
+    let real_json_key = format!(r#"{{{}}}"#, synth_json_field("password", &val));
+    assert_eq!(json_only.scan_slice(real_json_key.as_bytes()).len(), 1);
+}
+
+#[test]
+fn kv_and_header_arbitrary_separator_whitespace_redacts_in_bounded_memory() {
+    let engine = Engine::strict_ruleset();
+    let static_policy = RedactionPolicy::static_mask(b"[REDACTED]").expect("mask");
+    let hmac_policy = synth_hmac_policy(52);
+    let val = synth_opaque_secret(16, 709);
+    let gh = synth_crc32_token(*b"ghp_", 710);
+
+    for spaces in [9usize, 12, 64, 100, 2500] {
+        let pad = " ".repeat(spaces);
+
+        let kv_unquoted = format!("password={pad}{val} ok=1\n");
+        let out_u = engine.scrub_slice_with_policy(kv_unquoted.as_bytes(), &static_policy);
+        assert_eq!(
+            String::from_utf8(out_u).expect("utf8"),
+            format!("password={pad}[REDACTED] ok=1\n")
+        );
+
+        let kv_quoted = format!("password:{pad}\"{val}\" ok=1\n");
+        let out_q = engine.scrub_slice_with_policy(kv_quoted.as_bytes(), &static_policy);
+        assert_eq!(
+            String::from_utf8(out_q).expect("utf8"),
+            format!("password:{pad}\"[REDACTED]\" ok=1\n")
+        );
+
+        let promoted = format!("api_key={pad}{gh} ok=1\n");
+        let det = engine.scan_slice_detailed(promoted.as_bytes());
+        assert_eq!(det.len(), 1);
+        assert_eq!(det[0].finding.rule, RuleKind::GithubCrc32Token);
+        assert!(det[0].finding.checksum_verified);
+        assert_eq!(det[0].context_key.as_deref(), Some("api_key"));
+
+        let placeholder = format!("password={pad}null ok=1\n");
+        assert!(engine.scan_slice(placeholder.as_bytes()).is_empty());
+
+        let empty_val = format!("password={pad}\nnext=ok\n");
+        assert!(engine.scan_slice(empty_val.as_bytes()).is_empty());
+
+        let auth_hdr = format!("Authorization:{pad}Bearer {val}\nnext=ok\n");
+        let out_a = engine.scrub_slice_with_policy(auth_hdr.as_bytes(), &static_policy);
+        assert_eq!(
+            String::from_utf8(out_a).expect("utf8"),
+            format!("Authorization:{pad}[REDACTED]\nnext=ok\n")
+        );
+
+        for sample in [&kv_unquoted, &kv_quoted, &promoted, &placeholder, &auth_hdr] {
+            if spaces <= 100 {
+                assert_one_byte_parity_and_zero_bleed(&engine, sample.as_bytes(), &static_policy);
+                assert_one_byte_parity_and_zero_bleed(&engine, sample.as_bytes(), &hmac_policy);
+            } else {
+                let expected_f = engine.scan_slice(sample.as_bytes());
+                let expected_o = engine.scrub_slice_with_policy(sample.as_bytes(), &hmac_policy);
+                let (sf, so) = run_stream_with_policy(
+                    &engine,
+                    sample.as_bytes(),
+                    &[1, 7, 19, 64, 513],
+                    &hmac_policy,
+                );
+                assert_eq!(sf, expected_f);
+                assert_eq!(so, expected_o);
+            }
+        }
+    }
+}
+
+#[test]
+fn pem_armor_with_long_trailing_whitespace_redacts_full_multiline_body() {
+    let engine = Engine::strict_ruleset();
+    let static_policy = RedactionPolicy::static_mask(b"[REDACTED]").expect("mask");
+    let hmac_policy = synth_hmac_policy(63);
+    let dashes = "-".repeat(5);
+    let label = ["RSA", "PRIVATE", "KEY"].join(" ");
+    let body1 = synth_opaque_secret(48, 721);
+    let body2 = synth_opaque_secret(48, 722);
+
+    for (spaces, eol) in [(33usize, "\n"), (64, "\r\n"), (200, "\n")] {
+        let pad = " ".repeat(spaces);
+        let pem = format!(
+            "private_key={dashes}BEGIN {label}{dashes}{pad}{eol}{body1}{eol}{body2}{eol}{dashes}END {label}{dashes}{eol}after=ok{eol}"
+        );
+        let bytes = pem.as_bytes();
+        let findings = engine.scan_slice(bytes);
+        assert_eq!(findings.len(), 1);
+        let out = engine.scrub_slice_with_policy(bytes, &static_policy);
+        let out_str = String::from_utf8(out).expect("utf8");
+        assert!(
+            !out_str.contains(&body1) && !out_str.contains(&body2),
+            "PEM body leaked with {spaces} trailing spaces"
+        );
+        assert_eq!(out_str, format!("private_key=[REDACTED]{eol}after=ok{eol}"));
+        assert_one_byte_parity_and_zero_bleed(&engine, bytes, &static_policy);
+        assert_one_byte_parity_and_zero_bleed(&engine, bytes, &hmac_policy);
+    }
+
+    // Complete armor followed by > 32 spaces and non-EOL text must still stay single-line.
+    let single_line = format!(
+        "private_key={dashes}BEGIN {label}{dashes}{}inline_text\nnext=safe\n",
+        " ".repeat(48)
+    );
+    let out_single = engine.scrub_slice_with_policy(single_line.as_bytes(), &static_policy);
+    assert_eq!(
+        String::from_utf8(out_single).expect("utf8"),
+        "private_key=[REDACTED]\nnext=safe\n"
+    );
+    assert_one_byte_parity_and_zero_bleed(&engine, single_line.as_bytes(), &static_policy);
+}
+
+#[test]
+fn custom_prefix_starting_with_quote_preserves_slice_stream_parity_after_suppression() {
+    let engine = Engine::builder()
+        .with_context_config(ContextConfig::default())
+        .add_custom_rule(CustomRuleSpec {
+            name: "QuotedDelimToken".to_string(),
+            prefixes: vec![b"\",zz".to_vec()],
+            pattern: r##"",zz[a-z]{8}"##.to_string(),
+            max_len: 16,
+            boundary: BoundaryMode::None,
+        })
+        .expect("custom")
+        .build()
+        .expect("build");
+
+    let static_policy = RedactionPolicy::static_mask(b"[REDACTED]").expect("mask");
+    let hmac_policy = synth_hmac_policy(77);
+
+    // 1,100-byte unquoted KV inside JSON enters ActiveContextSuppression, ends on a `"`
+    // whose follower is `,`, immediately starting custom prefix `",zz`.
+    let long_val: String = (0..1100).map(|i| (b'a' + (i % 26) as u8) as char).collect();
+    let custom_tail: String = (0..8)
+        .map(|i| (b'a' + ((i * 3 + 2) % 26) as u8) as char)
+        .collect();
+    let input = format!(r#"{{"msg":"password={long_val}",zz{custom_tail}}}"#);
+    let bytes = input.as_bytes();
+
+    let findings = engine.scan_slice(bytes);
+    assert_eq!(findings.len(), 2, "expected contextual + custom finding");
+    assert_eq!(findings[0].rule, RuleKind::ContextualField);
+    assert_eq!(findings[1].rule, RuleKind::Custom(0));
+
+    let expected_static = engine.scrub_slice_with_policy(bytes, &static_policy);
+    assert_eq!(
+        String::from_utf8(expected_static.clone()).expect("utf8"),
+        r#"{"msg":"password=[REDACTED][REDACTED]}"#
+    );
+
+    // Exact 1-byte streaming parity and zero prefix bleed.
+    assert_one_byte_parity_and_zero_bleed(&engine, bytes, &static_policy);
+    assert_one_byte_parity_and_zero_bleed(&engine, bytes, &hmac_policy);
+
+    // Explicit 2-chunk cuts immediately around the closing quote byte.
+    let quote_pos = bytes
+        .iter()
+        .rposition(|&b| b == b'"')
+        .expect("closing quote");
+    let expected_hmac = engine.scrub_slice_with_policy(bytes, &hmac_policy);
+    for cut in quote_pos.saturating_sub(2)..=(quote_pos + 4).min(bytes.len() - 1) {
+        let (f, out) = run_stream_with_policy(&engine, bytes, &[cut, bytes.len()], &hmac_policy);
+        assert_eq!(f, findings, "2-chunk cut {cut} finding mismatch");
+        assert_eq!(out, expected_hmac, "2-chunk cut {cut} output mismatch");
+    }
+
+    // Also cover single-line PEM suppression ending on `"` right before `",zz...`.
+    let dashes = "-".repeat(5);
+    let pem_input = format!(r#"{{"ua":"private_key={dashes}BEGIN ",zz{custom_tail}}}"#);
+    let pem_bytes = pem_input.as_bytes();
+    let pem_findings = engine.scan_slice(pem_bytes);
+    assert_eq!(pem_findings.len(), 2);
+    assert_eq!(pem_findings[0].rule, RuleKind::ContextualField);
+    assert_eq!(pem_findings[1].rule, RuleKind::Custom(0));
+    assert_one_byte_parity_and_zero_bleed(&engine, pem_bytes, &static_policy);
+    assert_one_byte_parity_and_zero_bleed(&engine, pem_bytes, &hmac_policy);
+}
+
+#[test]
 fn bounded_suppression_prevents_log_blanking_and_preserves_subsequent_jsonl_records() {
     let engine = Engine::strict_ruleset();
     let policy = RedactionPolicy::static_mask(b"[REDACTED]").expect("mask");
