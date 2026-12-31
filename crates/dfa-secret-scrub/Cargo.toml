@@ -11,6 +11,11 @@ publish = false
 [lib]
 bench = false
 
+[[bin]]
+name = "dfa-secret-scrub"
+path = "src/bin/dfa-secret-scrub.rs"
+bench = false
+
 [dependencies]
 aho-corasick = "1.1"
 crc32fast = "1.5"

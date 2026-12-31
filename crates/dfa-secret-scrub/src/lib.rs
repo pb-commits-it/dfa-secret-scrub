@@ -17,6 +17,7 @@ mod custom;
 mod decode;
 mod redact;
 mod rules;
+pub mod sarif;
 mod stream;
 mod validators;
 

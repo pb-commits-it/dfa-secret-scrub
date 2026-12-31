@@ -105,6 +105,21 @@ assert_eq!(stream_findings, findings);
 assert!(stream_metrics.peak_holdback_bytes <= dfa_secret_scrub::STREAM_HOLDBACK_BYTES);
 ```
 
+### Streaming CLI (`dfa-secret-scrub`)
+
+Zero-dependency streaming CLI for files, stdin (`-`), and newline-delimited JSONL pipelines with audit exit codes (`0` clean, `1` findings, `2` error), `(dev, ino)` in-place collision refusal before truncation, env/file-only HMAC keys, and privacy-preserving SARIF 2.1.0 export (`"columnKind": "unicodeCodePoints"`, zero raw secret bytes):
+
+```bash
+# Scrub stdin with keyed HMAC-SHA256 placeholders (key supplied via env or file only)
+export SCRUB_HMAC_KEY="<16..=1024 byte key>"
+cat app.log | cargo run --locked --release --bin dfa-secret-scrub -- \
+  scrub --contextual --redact-mode hmac-sha256 --hex-chars 16 --hmac-key-env SCRUB_HMAC_KEY -
+
+# Audit files and emit SARIF 2.1.0 with Unicode code-point columns (exits 1 on findings)
+cargo run --locked --release --bin dfa-secret-scrub -- \
+  scan --jsonl --format sarif --report-out findings.sarif events.jsonl
+```
+
 ### Zero-Dependency Node.js 22+ WebAssembly `TransformStream` (`packages/dfa-secret-scrub-wasm`)
 
 `packages/dfa-secret-scrub-wasm` is currently a source-built private workspace package (`"private": true`); build the WASM artifact with `cargo build -p dfa-secret-scrub-wasm --target wasm32-unknown-unknown --locked --release` before importing locally.

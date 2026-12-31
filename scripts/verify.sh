@@ -93,6 +93,16 @@ echo "==> test debug (${CARGO_CMD[*]})"
 echo "==> test release (${CARGO_CMD[*]})"
 "${CARGO_CMD[@]}" test --workspace --locked --release
 
+echo "==> CLI neutral smoke (${CARGO_CMD[*]})"
+"${CARGO_CMD[@]}" build --locked -p dfa-secret-scrub --bin dfa-secret-scrub --release
+CLI_BIN="$RESOLVED_TARGET_DIR/release/dfa-secret-scrub"
+if [ ! -x "$CLI_BIN" ]; then
+  echo "FAIL: expected CLI binary not found at $CLI_BIN" >&2
+  exit 1
+fi
+"$CLI_BIN" --version
+printf 'hello world\n' | "$CLI_BIN" scan -
+
 echo "==> wasm32-unknown-unknown build (${CARGO_CMD[*]})"
 "${CARGO_CMD[@]}" build -p dfa-secret-scrub-wasm --target wasm32-unknown-unknown --locked --release
 

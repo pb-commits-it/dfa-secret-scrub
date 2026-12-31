@@ -1133,6 +1133,15 @@ impl StreamScanner<'_> {
     pub fn metrics(&self) -> StreamMetrics {
         self.core.metrics
     }
+
+    /// Lowest absolute stream byte offset that may still produce a future finding
+    /// (the active suppression start offset, or `bytes_scanned - buffered_len()`).
+    pub fn oldest_unresolved_offset(&self) -> u64 {
+        match &self.core.suppression {
+            Some(sup) => sup.start_offset,
+            None => self.core.base_offset,
+        }
+    }
 }
 
 /// Bounded `O(1)`-memory streaming scrubber safe across `1`-byte chunk splits.
@@ -1233,6 +1242,28 @@ impl<'a, W: Write> StreamScrubber<'a, W> {
         Ok((self.out, self.findings))
     }
 
+    /// Signals EOF, flushes the remaining holdback buffer to `out`, and returns
+    /// `(out, detailed_findings, final_metrics)` for streams with
+    /// [`Self::with_detailed_findings`] enabled.
+    pub fn finish_detailed(mut self) -> io::Result<(W, Vec<DetailedFinding>, StreamMetrics)> {
+        if self.poisoned {
+            return Err(Self::poisoned_error());
+        }
+        let mut sink = ScrubSink {
+            out: &mut self.out,
+            policy: &self.policy,
+            findings: &mut self.findings,
+            detailed_enabled: true,
+            detailed_findings: &mut self.detailed_findings,
+        };
+        if let Err(err) = self.core.finish(&mut sink) {
+            self.poisoned = true;
+            self.core.clear_sensitive();
+            return Err(err);
+        }
+        Ok((self.out, self.detailed_findings, self.core.metrics))
+    }
+
     /// Number of bytes currently retained in the holdback buffer (`<= STREAM_HOLDBACK_BYTES`).
     pub fn buffered_len(&self) -> usize {
         self.core.buf.len()
@@ -1241,6 +1272,15 @@ impl<'a, W: Write> StreamScrubber<'a, W> {
     /// Allocated capacity of the holdback buffer (`<= STREAM_HOLDBACK_BYTES`).
     pub fn buffer_capacity(&self) -> usize {
         self.core.buf.capacity()
+    }
+
+    /// Lowest absolute stream byte offset that may still produce a future finding
+    /// (the active suppression start offset, or `bytes_scanned - buffered_len()`).
+    pub fn oldest_unresolved_offset(&self) -> u64 {
+        match &self.core.suppression {
+            Some(sup) => sup.start_offset,
+            None => self.core.base_offset,
+        }
     }
 
     /// Snapshot of deterministic streaming work and holdback counters collected so far.
