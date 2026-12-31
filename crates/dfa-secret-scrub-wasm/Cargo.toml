@@ -12,4 +12,4 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-dfa-secret-scrub = { version = "0.1.0", path = "../dfa-secret-scrub" }
+dfa-secret-scrub = { version = "0.2.0", path = "../dfa-secret-scrub" }

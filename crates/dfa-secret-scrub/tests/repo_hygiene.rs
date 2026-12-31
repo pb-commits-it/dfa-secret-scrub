@@ -1,8 +1,10 @@
 //! Repository release-hygiene, documentation parity, and SVG asset checks.
 //! Designed to pass identically in git checkouts and `.git`-less archive exports.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 fn workspace_root() -> PathBuf {
     let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR")
@@ -370,8 +372,12 @@ fn svg_plates_have_no_external_fetches_or_unattributed_embedded_fonts() {
         }
 
         assert!(
-            svg.contains("128 KiB ladder: 248 us"),
-            "{rel}: Panel 03 128 KiB leader callout must disambiguate the scaling ladder"
+            svg.contains("REV 0.2.0"),
+            "{rel}: title block must report REV 0.2.0"
+        );
+        assert!(
+            svg.contains("128 KiB ladder: 188 us"),
+            "{rel}: Panel 03 128 KiB leader callout must match measured v0.2.0 scaling ladder"
         );
         assert!(
             svg.contains("jwt_quotes_128k"),
@@ -382,6 +388,128 @@ fn svg_plates_have_no_external_fetches_or_unattributed_embedded_fonts() {
             "{rel}: Panel 03 readout card must not reuse ambiguous jwt_nearmiss label"
         );
     }
+}
+
+#[test]
+fn public_repository_layout_matches_positive_allowlist() {
+    let root = workspace_root();
+    let force_archive_walk = std::env::var("DFA_SCRUB_CHECK_ARCHIVE_TREE").as_deref() == Ok("1");
+    let has_git = root.join(".git").exists();
+
+    let allowed_top_tracked: BTreeSet<&str> = [
+        "Cargo.toml",
+        "Cargo.lock",
+        "LICENSE",
+        "README.md",
+        "deny.toml",
+        "crates",
+        "docs",
+        "packages",
+        "scripts",
+        ".gitignore",
+    ]
+    .into_iter()
+    .collect();
+    let allowed_docs: BTreeSet<&str> = ["assets"].into_iter().collect();
+
+    if has_git && !force_archive_walk {
+        let out = Command::new("git")
+            .args(["-C", root.to_str().expect("utf8 root"), "ls-files", "-z"])
+            .output()
+            .expect("git ls-files");
+        assert!(
+            out.status.success(),
+            "git ls-files failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        for raw_entry in out.stdout.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+            let rel = std::str::from_utf8(raw_entry).expect("utf8 tracked path");
+            let mut comps = rel.split('/');
+            let top = comps.next().expect("top component");
+            assert!(
+                allowed_top_tracked.contains(top),
+                "unexpected tracked top-level path {top:?} (from {rel:?})"
+            );
+            if top == "docs" {
+                if let Some(sub) = comps.next() {
+                    assert!(
+                        allowed_docs.contains(sub),
+                        "unexpected tracked docs/ entry {sub:?} (from {rel:?})"
+                    );
+                }
+            }
+        }
+    } else {
+        let mut allowed_top_fs = allowed_top_tracked;
+        for extra in ["target", ".toolchain", ".scratch", "node_modules"] {
+            allowed_top_fs.insert(extra);
+        }
+        for entry in fs::read_dir(&root).expect("read workspace root") {
+            let entry = entry.expect("dir entry");
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            assert!(
+                allowed_top_fs.contains(name_str.as_ref()),
+                "unexpected top-level archive entry {name_str:?}"
+            );
+        }
+        let docs_dir = root.join("docs");
+        if docs_dir.is_dir() {
+            for entry in fs::read_dir(&docs_dir).expect("read docs/") {
+                let entry = entry.expect("docs entry");
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy();
+                assert!(
+                    allowed_docs.contains(name_str.as_ref()),
+                    "unexpected docs/ archive entry {name_str:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn release_version_and_typescript_exports_stay_in_parity() {
+    let root = workspace_root();
+    let expected_version = "0.2.0";
+
+    let root_toml = read_text(&root.join("Cargo.toml"));
+    assert!(
+        root_toml.contains(&format!("version = \"{expected_version}\"")),
+        "Cargo.toml workspace version must be {expected_version}"
+    );
+
+    let wasm_toml = read_text(&root.join("crates/dfa-secret-scrub-wasm/Cargo.toml"));
+    assert!(
+        wasm_toml.contains(&format!("version = \"{expected_version}\"")),
+        "crates/dfa-secret-scrub-wasm/Cargo.toml path dependency version must be {expected_version}"
+    );
+
+    let pkg_json = read_text(&root.join("packages/dfa-secret-scrub-wasm/package.json"));
+    assert!(
+        pkg_json.contains(&format!("\"version\": \"{expected_version}\"")),
+        "packages/dfa-secret-scrub-wasm/package.json version must be {expected_version}"
+    );
+
+    let mjs = read_text(&root.join("packages/dfa-secret-scrub-wasm/src/index.mjs"));
+    let dts = read_text(&root.join("packages/dfa-secret-scrub-wasm/src/index.d.ts"));
+    for sym in [
+        "compileRuleset",
+        "createSecretScrubTransformStream",
+        "scrubBytes",
+    ] {
+        assert!(mjs.contains(sym), "index.mjs missing export {sym}");
+        assert!(
+            dts.contains(&format!("export function {sym}")),
+            "index.d.ts missing declaration for {sym}"
+        );
+    }
+
+    let readme = read_text(&root.join("README.md"));
+    assert!(
+        readme.contains("5.13 GiB/s") && readme.contains("187.7 us") && readme.contains("363.4 us"),
+        "README.md throughput and ReDoS tables must match measured v0.2.0 Criterion results"
+    );
 }
 
 #[test]

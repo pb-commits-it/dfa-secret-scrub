@@ -163,22 +163,29 @@ The WASM crate (`crates/dfa-secret-scrub-wasm`) uses a validated guest allocatio
 
 ## Measured Performance
 
-Single-core CPU measurements recorded via `cargo +1.85.0 bench --locked -p dfa-secret-scrub --benches` (Criterion `0.5.1`, `n = 100` samples, point estimate and 95% confidence interval) on **AMD Ryzen 7 9700X (8-Core Processor)**, `rustc 1.85.0` (`bench` profile with thin LTO and `codegen-units = 1`).
+Single-core CPU measurements recorded for `v0.2.0` via `cargo +1.85.0 bench --locked -p dfa-secret-scrub --benches` (Criterion `0.5.1`, `n = 100` samples, point estimate and 95% confidence interval) on **AMD Ryzen 7 9700X (8-Core Processor)**, `rustc 1.85.0` (`bench` profile with thin LTO and `codegen-units = 1`, shared multi-tenant host load average ~60–104 during session; same-host `v0.1.0` baseline comparison verified zero regression on default ruleset workloads).
 
 | Workload | Input Size | Time (est `[95% CI]`) | Throughput (est `[95% CI]`) | GPU |
 |---|---:|---:|---:|---|
-| `scrub_slice` (clean JSON/HTTP logs) | `1 MiB` | `218.0 us` `[216.6, 219.6]` | `4.48 GiB/s` (`4.81 GB/s`) `[4.45, 4.51]` | not measured |
-| `scan_slice` (mixed JSON/HTTP + secrets) | `1 MiB` | `248.1 us` `[240.0, 257.0]` | `3.94 GiB/s` (`4.23 GB/s`) `[3.80, 4.07]` | not measured |
-| `StreamScrubber` (`64 KiB` chunks, clean) | `1 MiB` | `252.6 us` `[248.0, 258.1]` | `3.87 GiB/s` (`4.15 GB/s`) `[3.78, 3.94]` | not measured |
-| `scrub_slice` (mixed JSON/HTTP + secrets) | `1 MiB` | `263.3 us` `[259.0, 267.7]` | `3.71 GiB/s` (`3.98 GB/s`) `[3.65, 3.77]` | not measured |
-| `StreamScrubber` (`64 KiB` chunks, mixed) | `1 MiB` | `263.5 us` `[258.3, 269.5]` | `3.71 GiB/s` (`3.98 GB/s`) `[3.62, 3.78]` | not measured |
-| `scan_slice` (clean JSON/HTTP logs) | `1 MiB` | `285.8 us` `[266.0, 307.7]` | `3.42 GiB/s` (`3.67 GB/s`) `[3.17, 3.67]` | not measured |
-| Adversarial `digit_flood_twos` | `128 KiB` | `61.3 us` `[59.9, 62.7]` | `1.99 GiB/s` `[1.95, 2.04]` | not measured |
-| Adversarial `jwt_nearmiss_quotes` | `128 KiB` | `300.1 us` `[283.3, 321.8]` | `416.6 MiB/s` `[388.4, 441.3]` | not measured |
-| Adversarial `card_luhn_nearmiss` | `128 KiB` | `302.3 us` `[299.7, 305.3]` | `413.6 MiB/s` `[409.5, 417.2]` | not measured |
-| Adversarial `prefix_quote_storm` | `128 KiB` | `405.5 us` `[382.7, 431.3]` | `308.2 MiB/s` `[289.8, 326.6]` | not measured |
+| `scan_slice` (clean JSON/HTTP logs) | `1 MiB` | `190.2 us` `[187.6, 193.2]` | `5.13 GiB/s` (`5.51 GB/s`) `[5.06, 5.21]` | not measured |
+| `scan_slice` (mixed JSON/HTTP + secrets) | `1 MiB` | `194.9 us` `[194.3, 195.6]` | `5.01 GiB/s` (`5.38 GB/s`) `[4.99, 5.03]` | not measured |
+| `scrub_slice` (clean JSON/HTTP logs) | `1 MiB` | `196.6 us` `[195.2, 198.5]` | `4.97 GiB/s` (`5.33 GB/s`) `[4.92, 5.00]` | not measured |
+| `scrub_slice` (8 built-in + 4 custom DFAs) | `1 MiB` | `208.2 us` `[207.3, 209.2]` | `4.69 GiB/s` (`5.04 GB/s`) `[4.67, 4.71]` | not measured |
+| `scrub_slice` (mixed JSON/HTTP + secrets) | `1 MiB` | `208.7 us` `[207.8, 209.6]` | `4.68 GiB/s` (`5.02 GB/s`) `[4.66, 4.70]` | not measured |
+| `StreamScrubber` (`64 KiB` chunks, clean) | `1 MiB` | `228.7 us` `[218.8, 240.1]` | `4.27 GiB/s` (`4.58 GB/s`) `[4.07, 4.46]` | not measured |
+| `StreamScrubber` (`64 KiB` chunks, mixed) | `1 MiB` | `235.6 us` `[228.2, 244.3]` | `4.15 GiB/s` (`4.45 GB/s`) `[4.00, 4.28]` | not measured |
+| `scrub_slice` (`HMAC-SHA256` placeholders, mixed) | `1 MiB` | `293.8 us` `[290.6, 297.4]` | `3.32 GiB/s` (`3.57 GB/s`) `[3.28, 3.36]` | not measured |
+| `StreamScrubber` (`64 KiB`, `strict_ruleset` contextual JSON) | `1 MiB` | `1422.8 us` `[1410.8, 1437.0]` | `702.8 MiB/s` (`0.69 GiB/s`) `[695.9, 708.8]` | not measured |
+| Adversarial `digit_flood_twos` | `128 KiB` | `39.0 us` `[35.8, 42.8]` | `3.13 GiB/s` `[2.85, 3.41]` | not measured |
+| Adversarial `jwt_nearmiss_quotes` | `128 KiB` | `197.5 us` `[193.1, 202.9]` | `633.0 MiB/s` `[616.0, 647.3]` | not measured |
+| Adversarial `custom_rule_nearmiss` | `128 KiB` | `241.2 us` `[240.4, 242.3]` | `518.2 MiB/s` `[516.0, 520.1]` | not measured |
+| Adversarial `card_luhn_nearmiss` | `128 KiB` | `425.7 us` `[394.8, 453.8]` | `293.6 MiB/s` `[275.5, 316.6]` | not measured |
+| Adversarial `prefix_quote_storm` | `128 KiB` | `427.3 us` `[393.2, 465.6]` | `292.5 MiB/s` `[268.4, 317.9]` | not measured |
+| Adversarial `contextual_empty_value_storm` | `128 KiB` | `431.1 us` `[408.8, 454.3]` | `290.0 MiB/s` `[275.2, 305.8]` | not measured |
 
-Linear ReDoS scaling ladder (`redos_scaling_ladder/jwt_nearmiss`, Criterion `n = 100`): `32 KiB = 50.3 us [50.0, 50.8]` -> `64 KiB = 106.3 us [104.1, 109.2]` -> `128 KiB = 248.1 us [235.5, 260.0]` -> `256 KiB = 406.1 us [403.0, 409.7]` -> `512 KiB = 861.1 us [842.2, 883.1]` (`17.1x` elapsed time for `16x` input bytes).
+Linear ReDoS scaling ladders (Criterion `n = 100`):
+- `redos_scaling_ladder/jwt_nearmiss`: `32 KiB = 47.7 us [47.4, 48.2]` -> `64 KiB = 94.1 us [93.7, 94.5]` -> `128 KiB = 187.7 us [186.9, 188.5]` -> `256 KiB = 374.3 us [373.0, 375.8]` -> `512 KiB = 776.4 us [771.5, 782.4]` (`16.26x` elapsed time for `16x` input bytes).
+- `redos_scaling_ladder/contextual_nearmiss`: `32 KiB = 91.3 us [90.7, 92.0]` -> `64 KiB = 178.1 us [177.4, 179.1]` -> `128 KiB = 363.4 us [360.5, 366.7]` -> `256 KiB = 759.8 us [745.1, 777.3]` -> `512 KiB = 1489.5 us [1472.1, 1511.4]` (`16.31x` elapsed time for `16x` input bytes).
 
 ## Verification & Synthetic-Fixture Hygiene
 
