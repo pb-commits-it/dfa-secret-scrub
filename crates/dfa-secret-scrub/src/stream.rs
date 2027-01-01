@@ -8,7 +8,8 @@ use std::sync::Arc;
 
 use crate::context::{
     eval_context_candidate, resume_context_candidate, ActiveContextSuppression,
-    ActiveContextWhitespace, ContextEval, PendingContext, SuppressionStep, WhitespaceStep,
+    ActiveContextWhitespace, ContextEval, LineQuoteState, PendingContext, SuppressionStep,
+    WhitespaceStep,
 };
 use crate::crypto::{zeroize_bytes, HmacSha256State};
 use crate::redact::RedactionPolicy;
@@ -74,6 +75,7 @@ enum WindowOutcome {
     Resolved {
         consumed: usize,
         pending: Option<PendingWork>,
+        line_quote: LineQuoteState,
     },
     BeginSuppression {
         consumed: usize,
@@ -114,6 +116,7 @@ fn eval_candidate_batch(
     batch: WindowCandidateBatch,
     window: &[u8],
     prev2: [Option<u8>; 2],
+    line_quote: LineQuoteState,
     base_offset: u64,
     is_eof: bool,
     dfa_transitions: &mut u64,
@@ -149,6 +152,7 @@ fn eval_candidate_batch(
                     pos,
                     window,
                     prev2,
+                    line_quote,
                     base_offset,
                     is_eof,
                     dfa_transitions,
@@ -234,6 +238,7 @@ fn eval_candidate_batch(
                     pos,
                     window,
                     prev2,
+                    line_quote,
                     base_offset,
                     is_eof,
                     dfa_transitions,
@@ -304,11 +309,14 @@ fn process_window<S: StreamSink>(
     window: &[u8],
     base_offset: u64,
     prev2: [Option<u8>; 2],
+    mut line_quote: LineQuoteState,
     initial_pending: Option<PendingWork>,
     is_eof: bool,
     metrics: &mut StreamMetrics,
     sink: &mut S,
 ) -> Result<WindowOutcome, S::Error> {
+    let track_quotes = rules.context.is_some();
+    let mut line_quote_pos = 0usize;
     let mut emitted = 0usize;
     let mut pos = 0usize;
 
@@ -329,6 +337,10 @@ fn process_window<S: StreamSink>(
                         sink.on_finding(finding, rules.rule_name(kind), None, &window[..end])?;
                         metrics.findings_count += 1;
                         metrics.bytes_redacted += end as u64;
+                        if track_quotes && end > line_quote_pos {
+                            line_quote.advance_slice(&window[line_quote_pos..end]);
+                            line_quote_pos = end;
+                        }
                         emitted = end;
                         pos = end;
                     }
@@ -340,6 +352,7 @@ fn process_window<S: StreamSink>(
                         return Ok(WindowOutcome::Resolved {
                             consumed: 0,
                             pending: Some(PendingWork::Dfa(next_pending)),
+                            line_quote,
                         });
                     }
                 }
@@ -353,6 +366,7 @@ fn process_window<S: StreamSink>(
                     0,
                     window,
                     prev2,
+                    line_quote,
                     base_offset,
                     is_eof,
                     &mut metrics.dfa_transitions,
@@ -381,6 +395,13 @@ fn process_window<S: StreamSink>(
                         )?;
                         metrics.findings_count += 1;
                         metrics.bytes_redacted += (end - redact_start) as u64;
+                        if track_quotes {
+                            if redact_start > line_quote_pos {
+                                line_quote.advance_slice(&window[line_quote_pos..redact_start]);
+                            }
+                            line_quote = line_quote.after_value();
+                            line_quote_pos = end;
+                        }
                         emitted = end;
                         pos = end;
                     }
@@ -420,6 +441,7 @@ fn process_window<S: StreamSink>(
                         return Ok(WindowOutcome::Resolved {
                             consumed: 0,
                             pending: Some(PendingWork::Context(next_pending)),
+                            line_quote,
                         });
                     }
                 }
@@ -436,9 +458,13 @@ fn process_window<S: StreamSink>(
                 }
                 emitted = window.len();
             }
+            if track_quotes && emitted > line_quote_pos {
+                line_quote.advance_slice(&window[line_quote_pos..emitted]);
+            }
             break Ok(WindowOutcome::Resolved {
                 consumed: emitted,
                 pending: None,
+                line_quote,
             });
         }
 
@@ -457,9 +483,13 @@ fn process_window<S: StreamSink>(
                 }
                 emitted = flush_to;
             }
+            if track_quotes && emitted > line_quote_pos {
+                line_quote.advance_slice(&window[line_quote_pos..emitted]);
+            }
             break Ok(WindowOutcome::Resolved {
                 consumed: emitted,
                 pending: None,
+                line_quote,
             });
         };
 
@@ -470,12 +500,17 @@ fn process_window<S: StreamSink>(
             }
             emitted = cand;
         }
+        if track_quotes && cand > line_quote_pos {
+            line_quote.advance_slice(&window[line_quote_pos..cand]);
+            line_quote_pos = cand;
+        }
 
         match eval_candidate_batch(
             rules,
             batch,
             window,
             prev2,
+            line_quote,
             base_offset,
             is_eof,
             &mut metrics.dfa_transitions,
@@ -502,6 +537,17 @@ fn process_window<S: StreamSink>(
                 }
                 metrics.findings_count += 1;
                 metrics.bytes_redacted += (m.end - m.redact_start) as u64;
+                if track_quotes {
+                    if m.key_id.is_some() {
+                        if m.redact_start > line_quote_pos {
+                            line_quote.advance_slice(&window[line_quote_pos..m.redact_start]);
+                        }
+                        line_quote = line_quote.after_value();
+                    } else if m.end > line_quote_pos {
+                        line_quote.advance_slice(&window[line_quote_pos..m.end]);
+                    }
+                    line_quote_pos = m.end;
+                }
                 emitted = m.end;
                 pos = m.end;
             }
@@ -542,9 +588,13 @@ fn process_window<S: StreamSink>(
             }
             BatchOutcome::NeedMore(next_pending) => {
                 debug_assert!(!is_eof);
+                if track_quotes && emitted > line_quote_pos {
+                    line_quote.advance_slice(&window[line_quote_pos..emitted]);
+                }
                 break Ok(WindowOutcome::Resolved {
                     consumed: emitted,
                     pending: Some(next_pending),
+                    line_quote,
                 });
             }
         }
@@ -565,8 +615,10 @@ pub(crate) fn run_slice<S: StreamSink>(
         bytes_scanned: input.len() as u64,
         ..StreamMetrics::default()
     };
+    let track_quotes = rules.context.is_some();
     let mut cursor = 0usize;
     let mut prev2 = [None, None];
+    let mut line_quote = LineQuoteState::default();
     let mut pending: Option<PendingWork> = None;
 
     while cursor < input.len() {
@@ -576,13 +628,19 @@ pub(crate) fn run_slice<S: StreamSink>(
             window,
             cursor as u64,
             prev2,
+            line_quote,
             pending.take(),
             true,
             &mut metrics,
             sink,
         )? {
-            WindowOutcome::Resolved { consumed, .. } => {
+            WindowOutcome::Resolved {
+                consumed,
+                line_quote: next_lq,
+                ..
+            } => {
                 prev2 = advance_prev2(prev2, window, consumed);
+                line_quote = next_lq;
                 cursor += consumed;
             }
             WindowOutcome::BeginWhitespace {
@@ -596,6 +654,7 @@ pub(crate) fn run_slice<S: StreamSink>(
                             sink.on_plain(rest)?;
                         }
                         prev2 = whitespace.last2;
+                        line_quote = whitespace.line_quote;
                         cursor = input.len();
                     }
                     WhitespaceStep::Done {
@@ -606,6 +665,7 @@ pub(crate) fn run_slice<S: StreamSink>(
                             sink.on_plain(&rest[..ws_c])?;
                         }
                         prev2 = whitespace.last2;
+                        line_quote = whitespace.line_quote;
                         pending = next_pending.map(PendingWork::Context);
                         cursor += consumed + ws_c;
                     }
@@ -642,12 +702,17 @@ pub(crate) fn run_slice<S: StreamSink>(
                 )?;
                 metrics.findings_count += 1;
                 metrics.bytes_redacted += suppression.bytes_suppressed;
+                let mut post_lq = suppression.final_line_quote();
                 if pending_quote_byte {
                     sink.on_plain(b"\"")?;
                     prev2 = [suppression.last2[1], Some(b'"')];
+                    if track_quotes {
+                        post_lq.step(b'"');
+                    }
                 } else {
                     prev2 = suppression.last2;
                 }
+                line_quote = post_lq;
                 cursor += consumed + sup_consumed;
             }
         }
@@ -661,6 +726,7 @@ struct StreamCore {
     buf: Vec<u8>,
     base_offset: u64,
     prev2: [Option<u8>; 2],
+    line_quote: LineQuoteState,
     pending: Option<PendingWork>,
     suppression: Option<Box<ActiveContextSuppression>>,
     whitespace: Option<ActiveContextWhitespace>,
@@ -674,6 +740,7 @@ impl StreamCore {
             buf: Vec::with_capacity(STREAM_HOLDBACK_BYTES),
             base_offset: 0,
             prev2: [None, None],
+            line_quote: LineQuoteState::default(),
             pending: None,
             suppression: None,
             whitespace: None,
@@ -684,6 +751,7 @@ impl StreamCore {
     fn clear_sensitive(&mut self) {
         zeroize_bytes(&mut self.buf);
         self.buf.clear();
+        self.line_quote = LineQuoteState::default();
         self.pending = None;
         self.suppression = None;
         self.whitespace = None;
@@ -706,6 +774,7 @@ impl StreamCore {
         self.metrics.findings_count += 1;
         self.metrics.bytes_redacted += sup.bytes_suppressed;
         self.prev2 = sup.last2;
+        self.line_quote = sup.final_line_quote();
         self.base_offset = end_offset;
         Ok(())
     }
@@ -753,6 +822,7 @@ impl StreamCore {
                             sink.on_plain(chunk)?;
                         }
                         self.prev2 = ws.last2;
+                        self.line_quote = ws.line_quote;
                         self.base_offset = ws.offset;
                         self.whitespace = Some(ws);
                         return Ok(());
@@ -765,6 +835,7 @@ impl StreamCore {
                             sink.on_plain(&chunk[..consumed])?;
                         }
                         self.prev2 = ws.last2;
+                        self.line_quote = ws.line_quote;
                         self.base_offset = ws.offset;
                         self.pending = next_pending.map(PendingWork::Context);
                         chunk = &chunk[consumed..];
@@ -787,13 +858,19 @@ impl StreamCore {
                     &self.buf,
                     self.base_offset,
                     self.prev2,
+                    self.line_quote,
                     self.pending.take(),
                     false,
                     &mut self.metrics,
                     sink,
                 )? {
-                    WindowOutcome::Resolved { consumed, pending } => {
+                    WindowOutcome::Resolved {
+                        consumed,
+                        pending,
+                        line_quote,
+                    } => {
                         self.prev2 = advance_prev2(self.prev2, &self.buf, consumed);
+                        self.line_quote = line_quote;
                         self.base_offset += consumed as u64;
 
                         if consumed >= old_len && take < chunk.len() {
@@ -821,6 +898,7 @@ impl StreamCore {
                                     sink.on_plain(rest)?;
                                 }
                                 self.prev2 = whitespace.last2;
+                                self.line_quote = whitespace.line_quote;
                                 self.base_offset = whitespace.offset;
                                 zeroize_bytes(&mut self.buf);
                                 self.buf.clear();
@@ -840,6 +918,7 @@ impl StreamCore {
                                     sink.on_plain(&rest[..ws_c])?;
                                 }
                                 self.prev2 = whitespace.last2;
+                                self.line_quote = whitespace.line_quote;
                                 self.base_offset = whitespace.offset;
                                 let total_c = consumed + ws_c;
                                 if total_c >= old_len && take < chunk.len() {
@@ -902,13 +981,19 @@ impl StreamCore {
                 chunk,
                 self.base_offset,
                 self.prev2,
+                self.line_quote,
                 self.pending.take(),
                 false,
                 &mut self.metrics,
                 sink,
             )? {
-                WindowOutcome::Resolved { consumed, pending } => {
+                WindowOutcome::Resolved {
+                    consumed,
+                    pending,
+                    line_quote,
+                } => {
                     self.prev2 = advance_prev2(self.prev2, chunk, consumed);
+                    self.line_quote = line_quote;
                     self.base_offset += consumed as u64;
                     let tail = &chunk[consumed..];
                     debug_assert!(tail.len() <= STREAM_HOLDBACK_BYTES);
@@ -923,6 +1008,7 @@ impl StreamCore {
                     whitespace,
                 } => {
                     self.prev2 = whitespace.last2;
+                    self.line_quote = whitespace.line_quote;
                     self.base_offset = whitespace.offset;
                     self.whitespace = Some(whitespace);
                     chunk = &chunk[consumed..];
@@ -954,6 +1040,7 @@ impl StreamCore {
             }
             if let Some(ws) = self.whitespace.take() {
                 self.prev2 = ws.last2;
+                self.line_quote = ws.line_quote;
                 self.base_offset = ws.offset;
             }
 
@@ -966,13 +1053,19 @@ impl StreamCore {
                 &self.buf,
                 self.base_offset,
                 self.prev2,
+                self.line_quote,
                 self.pending.take(),
                 true,
                 &mut self.metrics,
                 sink,
             )? {
-                WindowOutcome::Resolved { consumed, .. } => {
+                WindowOutcome::Resolved {
+                    consumed,
+                    line_quote,
+                    ..
+                } => {
                     self.prev2 = advance_prev2(self.prev2, &self.buf, consumed);
+                    self.line_quote = line_quote;
                     self.base_offset += consumed as u64;
                     zeroize_bytes(&mut self.buf);
                     self.buf.clear();
@@ -988,6 +1081,7 @@ impl StreamCore {
                                 sink.on_plain(rest)?;
                             }
                             self.prev2 = whitespace.last2;
+                            self.line_quote = whitespace.line_quote;
                             self.base_offset = whitespace.offset;
                             zeroize_bytes(&mut self.buf);
                             self.buf.clear();
@@ -1001,6 +1095,7 @@ impl StreamCore {
                                 sink.on_plain(&rest[..ws_c])?;
                             }
                             self.prev2 = whitespace.last2;
+                            self.line_quote = whitespace.line_quote;
                             self.base_offset = whitespace.offset;
                             self.pending = next_pending.map(PendingWork::Context);
                             self.buf.drain(..consumed + ws_c);

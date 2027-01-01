@@ -2056,6 +2056,348 @@ fn glued_non_delimiter_and_unterminated_fragment_shapes_fail_closed() {
     }
 }
 
+#[test]
+fn residual_logfmt_glued_and_unterminated_json_keyword_tails_fail_closed() {
+    let engine = Engine::strict_ruleset();
+    let policies = [
+        RedactionPolicy::static_mask(b"[REDACTED]").expect("mask"),
+        RedactionPolicy::rule_tagged(),
+        synth_hmac_policy(103),
+    ];
+    let static_policy = &policies[0];
+
+    let secret = format!("s{}", synth_opaque_secret(16, 1001));
+    let secret_short_ident = format!("k{}", synth_opaque_secret(11, 1005));
+    let digits_12: String = (0..12)
+        .map(|i| (b'0' + ((i * 7 + 3) % 10) as u8) as char)
+        .collect();
+    let pw = ["pass", "word"].concat();
+    let pw_title = ["Pass", "word"].concat();
+    let ak = ["api", "_key"].concat();
+    let sec = ["sec", "ret"].concat();
+    let auth = "Authorization";
+    let mask = "[REDACTED]";
+    let pad80 = " ".repeat(80);
+
+    // 1. All 12 non-residual Class (a) logfmt-glued shapes fail closed across all 3 policies
+    //    with 1-byte zero-bleed parity and exhaustive 2-chunk cuts.
+    let class_a_cases: Vec<(String, String, &str)> = vec![
+        (
+            format!(r#"{pw}=" {secret} tag="v1""#),
+            format!(r#"{pw}="{mask}"v1""#),
+            &secret,
+        ),
+        (
+            format!(r#"{pw}=" env={secret} tag="v1" next=ok"#),
+            format!(r#"{pw}="{mask}"v1" next=ok"#),
+            &secret,
+        ),
+        (
+            format!(r#"{ak}=" {secret}="v1""#),
+            format!(r#"{ak}="{mask}"v1""#),
+            &secret,
+        ),
+        (
+            format!(r#"{sec}=" {secret} tag="""#),
+            format!(r#"{sec}="{mask}"""#),
+            &secret,
+        ),
+        (
+            format!(r#"{pw}=" {secret} tag:"v1""#),
+            format!(r#"{pw}="{mask}"v1""#),
+            &secret,
+        ),
+        (
+            format!(r#"{pw}=' {secret} tag='v1'"#),
+            format!(r#"{pw}='{mask}'v1'"#),
+            &secret,
+        ),
+        (
+            format!("{auth}: Bearer \" {secret} tag=\"v1\"\n"),
+            format!("{auth}: {mask}\n"),
+            &secret,
+        ),
+        (
+            format!(r#"{pw}:{pad80}" {secret} tag="v1""#),
+            format!(r#"{pw}:{pad80}"{mask}"v1""#),
+            &secret,
+        ),
+        (
+            format!(r#"{{"msg":"{pw}=' {secret} tag='v1'"}}"#),
+            format!(r#"{{"msg":"{pw}='{mask}'v1'"}}"#),
+            &secret,
+        ),
+        (
+            format!(r#"msg="ok" {pw}=" {secret} tag="v1""#),
+            format!(r#"msg="ok" {pw}="{mask}"v1""#),
+            &secret,
+        ),
+        (
+            format!(r#"note=don't users' len=12" {pw}=' {secret} tag='v1'"#),
+            format!(r#"note=don't users' len=12" {pw}='{mask}'v1'"#),
+            &secret,
+        ),
+        (
+            format!(r#"err="truncated; {pw}=" {secret} tag="v1""#),
+            format!(r#"err="truncated; {pw}="{mask}"v1""#),
+            &secret,
+        ),
+    ];
+    assert_eq!(class_a_cases.len(), 12);
+
+    // 2. All 24 non-residual Class (b) unterminated JSON-keyword & gate-first shapes fail closed.
+    let class_b_cases: Vec<(String, String, &str)> = vec![
+        (
+            format!(r#"{pw}=",{digits_12},true]"#),
+            format!(r#"{pw}="{mask}"#),
+            &digits_12,
+        ),
+        (
+            format!("{pw}=\",{digits_12},false]\n"),
+            format!("{pw}=\"{mask}\n"),
+            &digits_12,
+        ),
+        (
+            format!(r#"{pw}=",{digits_12},null]"#),
+            format!(r#"{pw}="{mask}"#),
+            &digits_12,
+        ),
+        (
+            format!("{pw}=\",{digits_12},true,\n"),
+            format!("{pw}=\"{mask}\n"),
+            &digits_12,
+        ),
+        (
+            format!(r#"{pw}=":{digits_12},true]"#),
+            format!(r#"{pw}="{mask}"#),
+            &digits_12,
+        ),
+        (
+            format!(r#"{pw}=",true,{digits_12}]"#),
+            format!(r#"{pw}="{mask}"#),
+            &digits_12,
+        ),
+        (
+            format!("{pw}=\",true,{digits_12},\n"),
+            format!("{pw}=\"{mask}\n"),
+            &digits_12,
+        ),
+        (
+            format!(r#"{pw}=", [{digits_12},true]"#),
+            format!(r#"{pw}="{mask}"#),
+            &digits_12,
+        ),
+        (
+            format!(r#"{pw}=":true}}"#),
+            format!(r#"{pw}="{mask}"#),
+            "true",
+        ),
+        (
+            format!("{pw}=\",true,\n"),
+            format!("{pw}=\"{mask}\n"),
+            "true",
+        ),
+        (
+            format!("{pw}=\":true,\n"),
+            format!("{pw}=\"{mask}\n"),
+            "true",
+        ),
+        (
+            format!("{pw}=\",{digits_12},true,[\n"),
+            format!("{pw}=\"{mask}\n"),
+            &digits_12,
+        ),
+        (
+            format!("{auth}: Bearer \",{digits_12},true]\n"),
+            format!("{auth}: {mask}\n"),
+            &digits_12,
+        ),
+        (
+            format!(r#"{pw}:{pad80}",{digits_12},true]"#),
+            format!(r#"{pw}:{pad80}"{mask}"#),
+            &digits_12,
+        ),
+        (
+            format!(r#"{pw}=":[true]"#),
+            format!(r#"{pw}="{mask}"#),
+            "true",
+        ),
+        (
+            format!(r#"{pw}="}},{digits_12},true]"#),
+            format!(r#"{pw}="{mask}"#),
+            &digits_12,
+        ),
+        (
+            format!("{pw}=\",{digits_12},\"x\"\n"),
+            format!("{pw}=\"{mask}\"x\"\n"),
+            &digits_12,
+        ),
+        (
+            format!("{{\"msg\":\"{pw}=',{digits_12},true,\n\"}}"),
+            format!("{{\"msg\":\"{pw}='{mask}\n\"}}"),
+            &digits_12,
+        ),
+        (
+            format!("{{\"msg\":\"{pw}=',{digits_12},true]\n\"}}"),
+            format!("{{\"msg\":\"{pw}='{mask}\n\"}}"),
+            &digits_12,
+        ),
+        (
+            format!("{auth}: Bearer \"\n"),
+            format!("{auth}: {mask}\n"),
+            "\"",
+        ),
+        (format!("{pw}=\" \n"), format!("{pw}=\"{mask}\n"), " "),
+        (
+            format!("err=\"truncated; {pw}=\",{digits_12},true,\n"),
+            format!("err=\"truncated; {pw}=\"{mask}\n"),
+            &digits_12,
+        ),
+        (
+            format!(r#"err="truncated; {pw}=":[true]"#),
+            format!(r#"err="truncated; {pw}="{mask}"#),
+            "true",
+        ),
+        (
+            format!(r#"err="truncated; {pw}=":{digits_12},true]"#),
+            format!(r#"err="truncated; {pw}="{mask}"#),
+            &digits_12,
+        ),
+    ];
+    assert_eq!(class_b_cases.len(), 24);
+
+    for (input, expected_static, needle) in class_a_cases.iter().chain(class_b_cases.iter()) {
+        let bytes = input.as_bytes();
+        let findings = engine.scan_slice(bytes);
+        assert_eq!(findings.len(), 1, "expected 1 finding for {input:?}");
+        let out_static = engine.scrub_slice_with_policy(bytes, static_policy);
+        assert_eq!(
+            String::from_utf8(out_static).expect("utf8"),
+            *expected_static,
+            "static output mismatch for {input:?}"
+        );
+
+        let check_slice = &needle.as_bytes()[..needle.len().min(8)];
+        for policy in &policies {
+            let scrubbed = engine.scrub_slice_with_policy(bytes, policy);
+            if check_slice.len() >= 8 {
+                assert!(
+                    !scrubbed
+                        .windows(check_slice.len())
+                        .any(|w| w == check_slice),
+                    "secret leaked for {input:?}"
+                );
+            }
+            assert_one_byte_parity_and_zero_bleed(&engine, bytes, policy);
+            for cut in 1..bytes.len() {
+                let (f, out) = run_stream_with_policy(&engine, bytes, &[cut, bytes.len()], policy);
+                assert_eq!(f, findings, "cut {cut} findings mismatch on {input:?}");
+                assert_eq!(out, scrubbed, "cut {cut} output mismatch on {input:?}");
+            }
+        }
+    }
+
+    // 3. Harmless JSON/logfmt controls remain completely intact (0 findings on label controls,
+    //    exact 1 finding on the >1024-byte suppressed JSON value followed by a harmless label).
+    let harmless_zero_cases: Vec<(String, bool)> = vec![
+        (format!(r#"["{pw_title}:", [123, true]]"#), true),
+        (format!(r#"["{pw_title}:", [true, 123]]"#), true),
+        (format!(r#"{{"{pw_title}:": true}}"#), true),
+        (format!(r#"{{"{pw_title}:": {{"nested": 42}}}}"#), true),
+        (format!(r#"{{"{pw_title}:": []}}"#), true),
+        (
+            format!(r#"msg="Enter {pw}:" user="alice" role="admin""#),
+            false,
+        ),
+        (
+            format!(r#"msg="Enter {pw}:" level=info user="alice""#),
+            false,
+        ),
+    ];
+
+    for (input, expect_json) in &harmless_zero_cases {
+        let bytes = input.as_bytes();
+        if *expect_json {
+            assert!(is_valid_json(bytes), "fixture must be valid JSON: {input}");
+        }
+        let findings = engine.scan_slice(bytes);
+        assert!(
+            findings.is_empty(),
+            "unexpected findings {findings:?} on harmless control {input:?}"
+        );
+        for policy in &policies {
+            let scrubbed = engine.scrub_slice_with_policy(bytes, policy);
+            assert_eq!(scrubbed, bytes, "harmless control modified: {input:?}");
+            assert_one_byte_parity_and_zero_bleed(&engine, bytes, policy);
+            for cut in 1..bytes.len() {
+                let (f, out) = run_stream_with_policy(&engine, bytes, &[cut, bytes.len()], policy);
+                assert!(f.is_empty(), "cut {cut} false finding on {input:?}");
+                assert_eq!(out, bytes, "cut {cut} output mismatch on {input:?}");
+            }
+        }
+    }
+
+    // >1024-byte suppressed JSON value followed by harmless `"label":"Password:"`.
+    let long_val: String = (0..1100)
+        .map(|i| (b'a' + ((i * 7 + 1) % 26) as u8) as char)
+        .collect();
+    let long_suppressed_json = format!(r#"{{"{pw}":"{long_val}","label":"{pw_title}:"}}"#);
+    let long_expected_static = format!(r#"{{"{pw}":"{mask}","label":"{pw_title}:"}}"#);
+    let long_bytes = long_suppressed_json.as_bytes();
+    let long_findings = engine.scan_slice(long_bytes);
+    assert_eq!(long_findings.len(), 1);
+    let long_out_static = engine.scrub_slice_with_policy(long_bytes, static_policy);
+    assert!(is_valid_json(&long_out_static));
+    assert_eq!(
+        String::from_utf8(long_out_static).expect("utf8"),
+        long_expected_static
+    );
+    for policy in &policies {
+        let scrubbed = engine.scrub_slice_with_policy(long_bytes, policy);
+        assert!(is_valid_json(&scrubbed));
+        assert_one_byte_parity_and_zero_bleed(&engine, long_bytes, policy);
+        let tail_start = long_bytes.len().saturating_sub(32);
+        for cut in tail_start..long_bytes.len() {
+            let (f, out) =
+                run_stream_with_policy(&engine, long_bytes, &[cut, long_bytes.len()], policy);
+            assert_eq!(f, long_findings, "tail cut {cut} finding mismatch");
+            assert_eq!(out, scrubbed, "tail cut {cut} output mismatch");
+        }
+    }
+
+    // 4. Pinned documented-residual boundary cases: earlier unclosed same-type quote followed
+    //    by a suffix accepted by the bounded continuation probes. Assert exact current output
+    //    (tripwire so any future semantics change is deliberate) AND deterministic slice == stream
+    //    parity across all 3 policies and exhaustive 2-chunk cuts.
+    let pinned_residual_cases: Vec<String> = vec![
+        format!(r#"err="truncated; {pw}=" {secret_short_ident}="v1""#),
+        format!(r#"err="truncated; {pw}=" env={secret} tag="v1""#),
+        format!(r#"err="truncated; {pw}=",{digits_12},true]"#),
+        format!(r#"err="truncated; {pw}=":true}}"#),
+    ];
+    for input in &pinned_residual_cases {
+        let bytes = input.as_bytes();
+        let findings = engine.scan_slice(bytes);
+        assert!(
+            findings.is_empty(),
+            "pinned documented-residual tripwire changed for {input:?}: {findings:?}"
+        );
+        for policy in &policies {
+            let scrubbed = engine.scrub_slice_with_policy(bytes, policy);
+            assert_eq!(
+                scrubbed, bytes,
+                "pinned documented-residual output changed for {input:?}"
+            );
+            assert_one_byte_parity_and_zero_bleed(&engine, bytes, policy);
+            for cut in 1..bytes.len() {
+                let (f, out) = run_stream_with_policy(&engine, bytes, &[cut, bytes.len()], policy);
+                assert_eq!(f, findings, "residual cut {cut} findings mismatch");
+                assert_eq!(out, scrubbed, "residual cut {cut} output mismatch");
+            }
+        }
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(48))]
 
