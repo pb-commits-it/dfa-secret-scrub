@@ -688,3 +688,111 @@ test("v0.2.1 residual logfmt-glued and unterminated JSON-keyword contextual shap
     ruleset.dispose();
   }
 });
+
+test("v0.2.1 monotonicity: open-quote JSON tails redacted by v0.2.0 stay redacted across WASM streams and all policies", async () => {
+  const ruleset = compileRuleset({
+    includeDefaults: true,
+    contextual: true,
+  });
+
+  try {
+    const pw = ["pass", "word"].join("");
+    const pwTitle = ["Pass", "word"].join("");
+    const ak = ["api", "_key"].join("");
+    const sec = ["sec", "ret"].join("");
+
+    const makeDigits = (offset) =>
+      Array.from({ length: 12 }, (_, i) => String((i * 7 + offset) % 10)).join("");
+    const d1 = makeDigits(1);
+    const d2 = makeDigits(2);
+    const d3 = makeDigits(3);
+    const d4 = makeDigits(4);
+    const d5 = makeDigits(5);
+    const d6 = makeDigits(6);
+    const d7 = makeDigits(7);
+
+    const payload = [
+      `err="truncated; ${pw}=",${d1},[]]`,
+      `err="truncated; ${ak}=",${d2},{}]`,
+      `err="truncated; ${sec}=",[[${d3},true]]]`,
+      `err="truncated; ${pw}=",[true,${d4}]]`,
+      `err='truncated; ${ak}=',[true,${d5}]]`,
+      `err="truncated; ${sec}=",[null,${d6}]]`,
+      `err="truncated; ${pw}=":[true],${d7},false]`,
+      `["${pwTitle}:", [true, 123]]`,
+      `["${pwTitle}:", [123, true]]`,
+      `{"${pwTitle}:": true}`,
+      `{"${pwTitle}:": {"nested": 42}}`,
+      `{"${pwTitle}:": []}`,
+      `msg="Enter ${pw}:" user="alice" role="admin"`,
+      `msg="Enter ${pw}:" level=info user="alice"`,
+      "",
+    ].join("\n");
+
+    const expectedStatic = [
+      `err="truncated; ${pw}="[REDACTED]`,
+      `err="truncated; ${ak}="[REDACTED]`,
+      `err="truncated; ${sec}="[REDACTED]`,
+      `err="truncated; ${pw}="[REDACTED]`,
+      `err='truncated; ${ak}='[REDACTED]`,
+      `err="truncated; ${sec}="[REDACTED]`,
+      `err="truncated; ${pw}="[REDACTED]`,
+      `["${pwTitle}:"[REDACTED]`,
+      `["${pwTitle}:", [123, true]]`,
+      `{"${pwTitle}:": true}`,
+      `{"${pwTitle}:": {"nested": 42}}`,
+      `{"${pwTitle}:": []}`,
+      `msg="Enter ${pw}:" user="alice" role="admin"`,
+      `msg="Enter ${pw}:" level=info user="alice"`,
+      "",
+    ].join("\n");
+
+    const key = new Uint8Array(32).map((_, i) => (i * 31 + 17) & 0xff);
+    const policies = [
+      { mode: "static", replacement: "[REDACTED]" },
+      { mode: "rule" },
+      { mode: "hmac-sha256", key, prefix: "REDACTED:hmac:", hexChars: 16 },
+    ];
+
+    for (const redaction of policies) {
+      const sliceRes = scrubBytes(enc.encode(payload), { ruleset, redaction });
+      const expectedText = dec.decode(sliceRes.output);
+
+      assert.equal(sliceRes.findings.length, 8, `expected 8 findings for ${redaction.mode}`);
+      assert.ok(sliceRes.metrics.peakHoldbackBytes <= 2048n);
+      if (redaction.mode === "static") {
+        assert.equal(expectedText, expectedStatic);
+      }
+
+      for (const needle of [d1, d2, d3, d4, d5, d6, d7]) {
+        assert.ok(
+          !expectedText.includes(needle),
+          `numeric payload ${needle} leaked under policy ${redaction.mode}`,
+        );
+      }
+
+      assert.ok(expectedText.includes("[123, true]"));
+      assert.ok(expectedText.includes('{"nested": 42}'));
+      assert.ok(expectedText.includes('level=info user="alice"'));
+
+      for (const chunkSize of [1, 7]) {
+        const seenMetrics = [];
+        const { text, findings } = await pipeChunked(payload, chunkSize, {
+          ruleset,
+          redaction,
+          onMetrics: (m) => seenMetrics.push(m),
+        });
+        assert.equal(
+          text,
+          expectedText,
+          `WASM chunk ${chunkSize} mismatch under policy ${redaction.mode}`,
+        );
+        assert.deepEqual(findings, sliceRes.findings);
+        assert.ok(seenMetrics.length >= 1);
+        assert.ok(seenMetrics.at(-1).peakHoldbackBytes <= 2048n);
+      }
+    }
+  } finally {
+    ruleset.dispose();
+  }
+});

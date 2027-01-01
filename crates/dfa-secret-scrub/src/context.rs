@@ -1249,6 +1249,7 @@ const AUTH_SCHEME_PREFIXES: &[&[u8]] = &[
 /// Keeps worst-case contextual holdback well below `STREAM_HOLDBACK_BYTES` (`2048` B).
 const MAX_QUOTE_PROBE_BYTES: usize = 256;
 const MAX_STRUCTURAL_PROBE_DEPTH: u8 = 8;
+const MAX_STRUCTURAL_PROBE_DEPTH_V020: u8 = 4;
 const MAX_CONTAINER_STACK: usize = 8;
 const MAX_LOGFMT_KEY_LEN: usize = 32;
 const MAX_INTERVENING_LOGFMT_PAIRS: usize = 4;
@@ -1411,6 +1412,7 @@ struct SepSeed {
     prior_keyword: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ClosingQuoteProbe {
     Closing,
     NotClosing,
@@ -2044,6 +2046,295 @@ fn probe_after_sep(
     }
 }
 
+/// Verbatim `v0.2.0` JSON closing-delimiter lookahead helper (`MAX_STRUCTURAL_PROBE_DEPTH_V020 = 4`,
+/// identical `256`-byte lookahead cap) conjoined with the container-balanced probe to guarantee
+/// structural monotonicity (`v0.2.1` never redacts less than `v0.2.0` on any input).
+fn probe_closing_delims_v020(
+    window: &[u8],
+    mut i: usize,
+    ctx: QuoteProbeCtx,
+    depth: u8,
+) -> ClosingQuoteProbe {
+    if depth >= MAX_STRUCTURAL_PROBE_DEPTH_V020 {
+        return ClosingQuoteProbe::NotClosing;
+    }
+    let mut saw_ws_after_delim = false;
+    loop {
+        if i >= ctx.limit {
+            return ClosingQuoteProbe::NotClosing;
+        }
+        match probe_get(window, i) {
+            None => {
+                return if ctx.is_eof {
+                    ClosingQuoteProbe::Closing
+                } else {
+                    ClosingQuoteProbe::NeedMore
+                };
+            }
+            Some(b'}' | b']') => {
+                saw_ws_after_delim = false;
+                i += 1;
+            }
+            Some(b) if is_horiz_ws(b) => {
+                saw_ws_after_delim = true;
+                i += 1;
+            }
+            Some(b'\r' | b'\n') => return ClosingQuoteProbe::Closing,
+            Some(b',') => {
+                return probe_after_sep_v020(window, i, ctx, depth + 1, false);
+            }
+            Some(b'{' | b'[') if saw_ws_after_delim => {
+                return probe_open_container_v020(window, i, ctx, depth + 1, true);
+            }
+            Some(_) => return ClosingQuoteProbe::NotClosing,
+        }
+    }
+}
+
+/// Verbatim `v0.2.0` JSON open-container lookahead helper.
+fn probe_open_container_v020(
+    window: &[u8],
+    pos: usize,
+    ctx: QuoteProbeCtx,
+    depth: u8,
+    allow_eol: bool,
+) -> ClosingQuoteProbe {
+    if depth >= MAX_STRUCTURAL_PROBE_DEPTH_V020 {
+        return ClosingQuoteProbe::NotClosing;
+    }
+    let open = probe_byte_at(window, pos);
+    let close = if open == b'{' { b'}' } else { b']' };
+    let i = match skip_horiz_ws_bounded(window, pos + 1, ctx.is_eof, ctx.limit) {
+        StepPos::At(p) => p,
+        StepPos::NeedMore => return ClosingQuoteProbe::NeedMore,
+        StepPos::Eof | StepPos::Limit => return ClosingQuoteProbe::NotClosing,
+    };
+    let b = probe_byte_at(window, i);
+    if b == b'\r' || b == b'\n' {
+        return if allow_eol {
+            ClosingQuoteProbe::Closing
+        } else {
+            ClosingQuoteProbe::NotClosing
+        };
+    }
+    if b == close {
+        if !allow_eol {
+            return ClosingQuoteProbe::NotClosing;
+        }
+        return probe_closing_delims_v020(window, i, ctx, depth + 1);
+    }
+    if open == b'{' {
+        if b != ctx.q {
+            return ClosingQuoteProbe::NotClosing;
+        }
+        let close_q = match scan_quoted_string_bounded(window, i, ctx.q, ctx.is_eof, ctx.limit) {
+            StepPos::At(p) => p,
+            StepPos::NeedMore => return ClosingQuoteProbe::NeedMore,
+            StepPos::Eof | StepPos::Limit => return ClosingQuoteProbe::NotClosing,
+        };
+        let after = match skip_horiz_ws_bounded(window, close_q + 1, ctx.is_eof, ctx.limit) {
+            StepPos::At(p) => p,
+            StepPos::NeedMore => return ClosingQuoteProbe::NeedMore,
+            StepPos::Eof | StepPos::Limit => return ClosingQuoteProbe::NotClosing,
+        };
+        return if probe_byte_at(window, after) == b':' {
+            ClosingQuoteProbe::Closing
+        } else {
+            ClosingQuoteProbe::NotClosing
+        };
+    }
+
+    if b == ctx.q {
+        let close_q = match scan_quoted_string_bounded(window, i, ctx.q, ctx.is_eof, ctx.limit) {
+            StepPos::At(p) => p,
+            StepPos::NeedMore => return ClosingQuoteProbe::NeedMore,
+            StepPos::Eof | StepPos::Limit => return ClosingQuoteProbe::NotClosing,
+        };
+        let after = match skip_horiz_ws_bounded(window, close_q + 1, ctx.is_eof, ctx.limit) {
+            StepPos::At(p) => p,
+            StepPos::NeedMore => return ClosingQuoteProbe::NeedMore,
+            StepPos::Eof | StepPos::Limit => return ClosingQuoteProbe::NotClosing,
+        };
+        return match probe_byte_at(window, after) {
+            b'\r' | b'\n' => ClosingQuoteProbe::Closing,
+            b']' => probe_closing_delims_v020(window, after, ctx, depth + 1),
+            b',' => probe_after_sep_v020(window, after, ctx, depth + 1, false),
+            _ => ClosingQuoteProbe::NotClosing,
+        };
+    }
+
+    if matches!(b, b't' | b'f' | b'n' | b'-' | b'0'..=b'9') {
+        let is_keyword = matches!(b, b't' | b'f' | b'n');
+        return match scan_json_literal_or_number_bounded(window, i, ctx.is_eof, ctx.limit) {
+            StepPos::At(end) => {
+                let after = match skip_horiz_ws_bounded(window, end, ctx.is_eof, ctx.limit) {
+                    StepPos::At(p) => p,
+                    StepPos::NeedMore => return ClosingQuoteProbe::NeedMore,
+                    StepPos::Eof | StepPos::Limit => return ClosingQuoteProbe::NotClosing,
+                };
+                match probe_byte_at(window, after) {
+                    b']' if is_keyword => probe_closing_delims_v020(window, after, ctx, depth + 1),
+                    b',' => probe_after_sep_v020(window, after, ctx, depth + 1, !is_keyword),
+                    _ => ClosingQuoteProbe::NotClosing,
+                }
+            }
+            StepPos::NeedMore => ClosingQuoteProbe::NeedMore,
+            StepPos::Eof | StepPos::Limit => ClosingQuoteProbe::NotClosing,
+        };
+    }
+
+    ClosingQuoteProbe::NotClosing
+}
+
+/// Verbatim `v0.2.0` JSON post-separator lookahead helper.
+fn probe_after_sep_v020(
+    window: &[u8],
+    sep_pos: usize,
+    ctx: QuoteProbeCtx,
+    depth: u8,
+    prior_ordinary: bool,
+) -> ClosingQuoteProbe {
+    if depth >= MAX_STRUCTURAL_PROBE_DEPTH_V020 {
+        return ClosingQuoteProbe::NotClosing;
+    }
+    let mut cur_sep_pos = sep_pos;
+    let mut verified_quoted_elems = 0usize;
+    let mut consumed_ordinary = prior_ordinary;
+    let mut saw_concrete_json_token = false;
+    loop {
+        let sep_b = probe_byte_at(window, cur_sep_pos);
+        let i = match skip_horiz_ws_bounded(window, cur_sep_pos + 1, ctx.is_eof, ctx.limit) {
+            StepPos::At(pos) => pos,
+            StepPos::NeedMore => return ClosingQuoteProbe::NeedMore,
+            StepPos::Eof | StepPos::Limit => return ClosingQuoteProbe::NotClosing,
+        };
+
+        let b = probe_byte_at(window, i);
+        if b == b'\r' || b == b'\n' {
+            return if !consumed_ordinary || saw_concrete_json_token {
+                ClosingQuoteProbe::Closing
+            } else {
+                ClosingQuoteProbe::NotClosing
+            };
+        }
+
+        if b == ctx.q {
+            saw_concrete_json_token = true;
+            let close_pos =
+                match scan_quoted_string_bounded(window, i, ctx.q, ctx.is_eof, ctx.limit) {
+                    StepPos::At(pos) => pos,
+                    StepPos::NeedMore => return ClosingQuoteProbe::NeedMore,
+                    StepPos::Eof | StepPos::Limit => return ClosingQuoteProbe::NotClosing,
+                };
+            let after = match skip_horiz_ws_bounded(window, close_pos + 1, ctx.is_eof, ctx.limit) {
+                StepPos::At(pos) => pos,
+                StepPos::NeedMore => return ClosingQuoteProbe::NeedMore,
+                StepPos::Eof | StepPos::Limit => return ClosingQuoteProbe::NotClosing,
+            };
+            let next_b = probe_byte_at(window, after);
+            if sep_b == b':' {
+                match next_b {
+                    b'\r' | b'\n' => return ClosingQuoteProbe::Closing,
+                    b'}' => {
+                        return probe_closing_delims_v020(window, after, ctx, depth + 1);
+                    }
+                    b',' => {
+                        cur_sep_pos = after;
+                        continue;
+                    }
+                    _ => return ClosingQuoteProbe::NotClosing,
+                }
+            } else {
+                match next_b {
+                    b'\r' | b'\n' | b':' => return ClosingQuoteProbe::Closing,
+                    b']' => {
+                        return probe_closing_delims_v020(window, after, ctx, depth + 1);
+                    }
+                    b',' => {
+                        verified_quoted_elems += 1;
+                        if verified_quoted_elems >= 2 {
+                            return ClosingQuoteProbe::Closing;
+                        }
+                        cur_sep_pos = after;
+                        continue;
+                    }
+                    _ => return ClosingQuoteProbe::NotClosing,
+                }
+            }
+        }
+
+        if b == b'{' || b == b'[' {
+            let allow_eol = !consumed_ordinary || saw_concrete_json_token;
+            return probe_open_container_v020(window, i, ctx, depth + 1, allow_eol);
+        }
+
+        if matches!(b, b't' | b'f' | b'n' | b'-' | b'0'..=b'9') {
+            let is_keyword = matches!(b, b't' | b'f' | b'n');
+            if is_keyword {
+                saw_concrete_json_token = true;
+            } else {
+                consumed_ordinary = true;
+            }
+            match scan_json_literal_or_number_bounded(window, i, ctx.is_eof, ctx.limit) {
+                StepPos::At(end) => {
+                    let after = match skip_horiz_ws_bounded(window, end, ctx.is_eof, ctx.limit) {
+                        StepPos::At(pos) => pos,
+                        StepPos::NeedMore => return ClosingQuoteProbe::NeedMore,
+                        StepPos::Eof | StepPos::Limit => return ClosingQuoteProbe::NotClosing,
+                    };
+                    let next_b = probe_byte_at(window, after);
+                    if next_b == b',' {
+                        cur_sep_pos = after;
+                        continue;
+                    }
+                    if saw_concrete_json_token
+                        && ((sep_b == b':' && next_b == b'}') || (sep_b == b',' && next_b == b']'))
+                    {
+                        return probe_closing_delims_v020(window, after, ctx, depth + 1);
+                    }
+                    return ClosingQuoteProbe::NotClosing;
+                }
+                StepPos::NeedMore => return ClosingQuoteProbe::NeedMore,
+                StepPos::Eof | StepPos::Limit => return ClosingQuoteProbe::NotClosing,
+            }
+        }
+
+        return ClosingQuoteProbe::NotClosing;
+    }
+}
+
+/// Structural monotonicity conjunction for `}`/`]` continuations: returns `Closing`
+/// only when both the container-balanced probe and the verbatim `v0.2.0` decision
+/// procedure return `Closing` (short-circuiting on `NotClosing` / `NeedMore`).
+fn probe_json_closing_delims(window: &[u8], pos: usize, ctx: QuoteProbeCtx) -> ClosingQuoteProbe {
+    match probe_closing_delims(window, pos, ctx, 0, ContainerStack::default(), false) {
+        ClosingQuoteProbe::Closing => probe_closing_delims_v020(window, pos, ctx, 0),
+        other => other,
+    }
+}
+
+/// Structural monotonicity conjunction for `,`/`:` continuations: returns `Closing`
+/// only when both the container-balanced probe and the verbatim `v0.2.0` decision
+/// procedure return `Closing` (short-circuiting on `NotClosing` / `NeedMore`).
+fn probe_json_after_sep(window: &[u8], pos: usize, ctx: QuoteProbeCtx) -> ClosingQuoteProbe {
+    let first_sep = probe_byte_at(window, pos);
+    match probe_after_sep(
+        window,
+        pos,
+        ctx,
+        0,
+        ContainerStack::default(),
+        false,
+        SepSeed {
+            in_object: first_sep == b':',
+            ..SepSeed::default()
+        },
+    ) {
+        ClosingQuoteProbe::Closing => probe_after_sep_v020(window, pos, ctx, 0, false),
+        other => other,
+    }
+}
+
 fn probe_after_whitespace_quote(
     window: &[u8],
     ws_start: usize,
@@ -2061,21 +2352,10 @@ fn probe_after_whitespace_quote(
         return ClosingQuoteProbe::Closing;
     }
     if first_non_ws == b'}' || first_non_ws == b']' {
-        return probe_closing_delims(window, i, ctx, 0, ContainerStack::default(), false);
+        return probe_json_closing_delims(window, i, ctx);
     }
     if first_non_ws == b',' || first_non_ws == b':' {
-        return probe_after_sep(
-            window,
-            i,
-            ctx,
-            0,
-            ContainerStack::default(),
-            false,
-            SepSeed {
-                in_object: first_non_ws == b':',
-                ..SepSeed::default()
-            },
-        );
+        return probe_json_after_sep(window, i, ctx);
     }
     if first_non_ws == ctx.q {
         return ClosingQuoteProbe::NotClosing;
@@ -2332,21 +2612,10 @@ fn probe_closing_quote_inner(
                 return ClosingQuoteProbe::Closing;
             }
             if b == b'}' || b == b']' {
-                return probe_closing_delims(window, i, ctx, 0, ContainerStack::default(), false);
+                return probe_json_closing_delims(window, i, ctx);
             }
             if b == b',' || b == b':' {
-                return probe_after_sep(
-                    window,
-                    i,
-                    ctx,
-                    0,
-                    ContainerStack::default(),
-                    false,
-                    SepSeed {
-                        in_object: b == b':',
-                        ..SepSeed::default()
-                    },
-                );
+                return probe_json_after_sep(window, i, ctx);
             }
             return ClosingQuoteProbe::NotClosing;
         }
@@ -2354,22 +2623,11 @@ fn probe_closing_quote_inner(
     }
 
     if next == b'}' || next == b']' {
-        return probe_closing_delims(window, next_pos, ctx, 0, ContainerStack::default(), false);
+        return probe_json_closing_delims(window, next_pos, ctx);
     }
 
     if next == b',' || next == b':' {
-        return probe_after_sep(
-            window,
-            next_pos,
-            ctx,
-            0,
-            ContainerStack::default(),
-            false,
-            SepSeed {
-                in_object: next == b':',
-                ..SepSeed::default()
-            },
-        );
+        return probe_json_after_sep(window, next_pos, ctx);
     }
 
     if allow_nested && next == other_q {
@@ -2957,7 +3215,11 @@ pub(crate) enum ExactSpanMatch {
 
 #[cfg(test)]
 mod tests {
-    use super::{probe_stats, LineQuoteState, QuoteNesting, MAX_QUOTE_PROBE_BYTES};
+    use super::{
+        probe_after_sep, probe_after_sep_v020, probe_closing_delims, probe_closing_delims_v020,
+        probe_closing_quote, probe_stats, ClosingQuoteProbe, ContainerStack, LineQuoteState,
+        QuoteNesting, QuoteProbeCtx, SepSeed, MAX_QUOTE_PROBE_BYTES,
+    };
     use crate::Engine;
 
     #[test]
@@ -3073,5 +3335,212 @@ mod tests {
                 "{label} non-linear probe-byte ratio {ratio:.4} > 2.05 (64k={b64}, 128k={b128}, calls={c64}->{c128})"
             );
         }
+    }
+
+    #[test]
+    fn json_closing_quote_probe_is_monotone_tightening_relative_to_v020() {
+        // 1. Direct verification of all 4 open-quote JSON regression families + variants.
+        let mut open_double = LineQuoteState::default();
+        open_double.step(b'"');
+        let mut open_single = LineQuoteState::default();
+        open_single.step(b'\'');
+
+        let direct_fail_closed: &[(&[u8], LineQuoteState)] = &[
+            (b"\",123456789012,[]]", open_double),
+            (b"\",123456789012,{}]", open_double),
+            (b"\",[[123456789012,true]]]", open_double),
+            (b"\",[true,123456789012]]", open_double),
+            (b"',[true,123456789012]]", open_single),
+            (b"\",[null,123456789012]]", open_double),
+            (b"\": [true],123456789012,false]", open_double),
+            (b"\":[true],123456789012,false]", open_double),
+        ];
+        for &(tail, lq) in direct_fail_closed {
+            assert_eq!(
+                probe_closing_quote(tail, 0, lq, true),
+                ClosingQuoteProbe::NotClosing,
+                "expected NotClosing for {:?}",
+                String::from_utf8_lossy(tail)
+            );
+        }
+
+        // 2. Seeded 12,000-trial differential check: whenever the v0.2.0 JSON decision procedure
+        //    returns NotClosing, the combined v0.2.1 probe MUST also return NotClosing (0 loosenings),
+        //    bounded within MAX_QUOTE_PROBE_BYTES with exact streaming prefix stability.
+        let mut rng: u64 = 0xA11C_E021_50D7_83F1;
+        let mut next_u64 = || -> u64 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        let quotes = *b"\"'";
+        let lead_ws: [&[u8]; 3] = [b"", b" ", b"\t"];
+        let first_seps = *b",:}]";
+        let atoms_dq: [&[u8]; 18] = [
+            b"123456789012",
+            b"42",
+            b"true",
+            b"false",
+            b"null",
+            b"\"x\"",
+            b"\"k\":\"v\"",
+            b"[]",
+            b"{}",
+            b"[",
+            b"{",
+            b"[[",
+            b"[true,123456789012]",
+            b"[null,123456789012]",
+            b"[123456789012,true]",
+            b"[\"a\",123456789012]",
+            b"{\"nested\":42}",
+            b"[true]",
+        ];
+        let atoms_sq: [&[u8]; 18] = [
+            b"123456789012",
+            b"42",
+            b"true",
+            b"false",
+            b"null",
+            b"'x'",
+            b"'k':'v'",
+            b"[]",
+            b"{}",
+            b"[",
+            b"{",
+            b"[[",
+            b"[true,123456789012]",
+            b"[null,123456789012]",
+            b"[123456789012,true]",
+            b"['a',123456789012]",
+            b"{'nested':42}",
+            b"[true]",
+        ];
+        let joins: [&[u8]; 8] = [b",", b":", b", ", b"]", b"}", b"],", b"},", b"]]"];
+        let tails: [&[u8]; 8] = [b"]", b"}", b"]]", b"}]", b"}}", b",\n", b"\n", b""];
+
+        let mut buf = Vec::with_capacity(256);
+        let mut conjunction_tightened_over_raw = 0usize;
+        let mut v021_tightened_over_v020 = 0usize;
+        let mut both_closing = 0usize;
+
+        for trial in 0..12_000usize {
+            let q = quotes[(next_u64() as usize) & 1];
+            let lq = if q == b'"' { open_double } else { open_single };
+            let ws = lead_ws[(next_u64() as usize) % lead_ws.len()];
+            let first = first_seps[(next_u64() as usize) % first_seps.len()];
+            let atoms = if q == b'"' { &atoms_dq } else { &atoms_sq };
+
+            buf.clear();
+            buf.push(q);
+            buf.extend_from_slice(ws);
+            let start_pos = buf.len();
+            buf.push(first);
+
+            let parts = 1 + ((next_u64() as usize) % 5);
+            for part in 0..parts {
+                if part > 0 {
+                    buf.extend_from_slice(joins[(next_u64() as usize) % joins.len()]);
+                }
+                buf.extend_from_slice(atoms[(next_u64() as usize) % atoms.len()]);
+            }
+            buf.extend_from_slice(tails[(next_u64() as usize) % tails.len()]);
+
+            let ctx = QuoteProbeCtx {
+                q,
+                is_eof: true,
+                limit: 1 + MAX_QUOTE_PROBE_BYTES,
+            };
+            let v020 = if first == b'}' || first == b']' {
+                probe_closing_delims_v020(&buf, start_pos, ctx, 0)
+            } else {
+                probe_after_sep_v020(&buf, start_pos, ctx, 0, false)
+            };
+            let v021_raw = if first == b'}' || first == b']' {
+                probe_closing_delims(&buf, start_pos, ctx, 0, ContainerStack::default(), false)
+            } else {
+                probe_after_sep(
+                    &buf,
+                    start_pos,
+                    ctx,
+                    0,
+                    ContainerStack::default(),
+                    false,
+                    SepSeed {
+                        in_object: first == b':',
+                        ..SepSeed::default()
+                    },
+                )
+            };
+
+            probe_stats::reset();
+            let combined = probe_closing_quote(&buf, 0, lq, true);
+            let (_, _, max_span) = probe_stats::snapshot();
+            assert!(
+                max_span <= MAX_QUOTE_PROBE_BYTES,
+                "trial {trial} exceeded MAX_QUOTE_PROBE_BYTES ({max_span})"
+            );
+
+            if v020 == ClosingQuoteProbe::NotClosing {
+                assert_eq!(
+                    combined,
+                    ClosingQuoteProbe::NotClosing,
+                    "monotonicity violation on trial {trial}: v0.2.0 returned NotClosing but combined returned {combined:?} for {:?}",
+                    String::from_utf8_lossy(&buf)
+                );
+            }
+            let expected_combined =
+                if v020 == ClosingQuoteProbe::Closing && v021_raw == ClosingQuoteProbe::Closing {
+                    ClosingQuoteProbe::Closing
+                } else {
+                    ClosingQuoteProbe::NotClosing
+                };
+            assert_eq!(
+                combined,
+                expected_combined,
+                "conjunction mismatch on trial {trial} for {:?}",
+                String::from_utf8_lossy(&buf)
+            );
+
+            if v021_raw == ClosingQuoteProbe::Closing && v020 == ClosingQuoteProbe::NotClosing {
+                conjunction_tightened_over_raw += 1;
+            }
+            if v020 == ClosingQuoteProbe::Closing && combined == ClosingQuoteProbe::NotClosing {
+                v021_tightened_over_v020 += 1;
+            }
+            if combined == ClosingQuoteProbe::Closing {
+                both_closing += 1;
+            }
+
+            // Streaming prefix stability across every cut 1..buf.len() on sampled trials.
+            if trial % 24 == 0 {
+                for cut in 1..buf.len() {
+                    let prefix_res = probe_closing_quote(&buf[..cut], 0, lq, false);
+                    if prefix_res != ClosingQuoteProbe::NeedMore {
+                        assert_eq!(
+                            prefix_res,
+                            combined,
+                            "streaming prefix instability at cut {cut} of trial {trial} for {:?}",
+                            String::from_utf8_lossy(&buf)
+                        );
+                    }
+                }
+            }
+        }
+
+        assert!(
+            conjunction_tightened_over_raw > 0,
+            "differential generator must exercise tails tightened by v0.2.0 conjunction"
+        );
+        assert!(
+            v021_tightened_over_v020 > 0,
+            "differential generator must exercise tails tightened by v0.2.1 structural probe"
+        );
+        assert!(
+            both_closing > 0,
+            "differential generator must exercise valid JSON controls preserved by both probes"
+        );
     }
 }

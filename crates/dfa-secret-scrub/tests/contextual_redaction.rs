@@ -2301,7 +2301,6 @@ fn residual_logfmt_glued_and_unterminated_json_keyword_tails_fail_closed() {
     //    exact 1 finding on the >1024-byte suppressed JSON value followed by a harmless label).
     let harmless_zero_cases: Vec<(String, bool)> = vec![
         (format!(r#"["{pw_title}:", [123, true]]"#), true),
-        (format!(r#"["{pw_title}:", [true, 123]]"#), true),
         (format!(r#"{{"{pw_title}:": true}}"#), true),
         (format!(r#"{{"{pw_title}:": {{"nested": 42}}}}"#), true),
         (format!(r#"{{"{pw_title}:": []}}"#), true),
@@ -2334,6 +2333,41 @@ fn residual_logfmt_glued_and_unterminated_json_keyword_tails_fail_closed() {
                 assert!(f.is_empty(), "cut {cut} false finding on {input:?}");
                 assert_eq!(out, bytes, "cut {cut} output mismatch on {input:?}");
             }
+        }
+    }
+
+    // Over-redaction retained from v0.2.0 to preserve structural monotonicity (the v0.2.0
+    // JSON lookahead rejects `[true, 123]` after a leading key-label element).
+    let retained_over_redaction = format!(r#"["{pw_title}:", [true, 123]]"#);
+    let retained_expected_static = format!(r#"["{pw_title}:"{mask}"#);
+    let retained_bytes = retained_over_redaction.as_bytes();
+    assert!(is_valid_json(retained_bytes));
+    let retained_findings = engine.scan_slice(retained_bytes);
+    assert_eq!(
+        retained_findings.len(),
+        1,
+        "expected retained v0.2.0 over-redaction on {retained_over_redaction:?}"
+    );
+    assert_eq!(
+        String::from_utf8(engine.scrub_slice_with_policy(retained_bytes, static_policy))
+            .expect("utf8"),
+        retained_expected_static
+    );
+    for policy in &policies {
+        let expected_out = engine.scrub_slice_with_policy(retained_bytes, policy);
+        assert_one_byte_parity_and_zero_bleed(&engine, retained_bytes, policy);
+        let (f7, out7) = run_stream_with_policy(&engine, retained_bytes, &[7], policy);
+        assert_eq!(f7, retained_findings);
+        assert_eq!(out7, expected_out);
+        for cut in 1..retained_bytes.len() {
+            let (f, out) = run_stream_with_policy(
+                &engine,
+                retained_bytes,
+                &[cut, retained_bytes.len()],
+                policy,
+            );
+            assert_eq!(f, retained_findings);
+            assert_eq!(out, expected_out);
         }
     }
 
@@ -2969,5 +3003,104 @@ proptest! {
 
             assert_one_byte_parity_and_zero_bleed(&engine, bytes, policy);
         }
+    }
+}
+
+#[test]
+fn json_probe_monotonicity_tripwires_retain_v020_redactions() {
+    let engine = Engine::strict_ruleset();
+    let policies = [
+        RedactionPolicy::static_mask(b"[REDACTED]").expect("mask"),
+        RedactionPolicy::rule_tagged(),
+        synth_hmac_policy(123),
+    ];
+    let static_policy = &policies[0];
+
+    let pw = ["pass", "word"].concat();
+    let ak = ["api", "_key"].concat();
+    let sec = ["sec", "ret"].concat();
+    let pw_title = ["Pass", "word"].concat();
+    let mask = "[REDACTED]";
+    let digits_12: String = (0..12)
+        .map(|i| (b'0' + ((i * 7 + 5) % 10) as u8) as char)
+        .collect();
+
+    // Open-quote JSON continuation shapes that v0.2.0 redacted; structural monotonicity
+    // guarantees every one remains redacted identically across slice, 1-byte, 7-byte,
+    // exhaustive 2-chunk cuts, and all 3 redaction policies.
+    let monotonicity_cases: Vec<(String, String)> = vec![
+        (
+            format!(r#"err="truncated; {pw}=",{digits_12},[]]"#),
+            format!(r#"err="truncated; {pw}="{mask}"#),
+        ),
+        (
+            format!(r#"err="truncated; {ak}=",{digits_12},{{}}]"#),
+            format!(r#"err="truncated; {ak}="{mask}"#),
+        ),
+        (
+            format!(r#"err="truncated; {sec}=",[[{digits_12},true]]]"#),
+            format!(r#"err="truncated; {sec}="{mask}"#),
+        ),
+        (
+            format!(r#"err="truncated; {pw}=",[true,{digits_12}]]"#),
+            format!(r#"err="truncated; {pw}="{mask}"#),
+        ),
+        (
+            format!(r#"err='truncated; {ak}=',[true,{digits_12}]]"#),
+            format!(r#"err='truncated; {ak}='{mask}"#),
+        ),
+        (
+            format!(r#"err="truncated; {sec}=",[null,{digits_12}]]"#),
+            format!(r#"err="truncated; {sec}="{mask}"#),
+        ),
+        (
+            format!(r#"err="truncated; {pw}=":[true],{digits_12},false]"#),
+            format!(r#"err="truncated; {pw}="{mask}"#),
+        ),
+    ];
+
+    for (input, expected_static) in &monotonicity_cases {
+        let bytes = input.as_bytes();
+        let findings = engine.scan_slice(bytes);
+        assert_eq!(findings.len(), 1, "expected 1 finding for {input:?}");
+        let out_static = engine.scrub_slice_with_policy(bytes, static_policy);
+        assert_eq!(
+            String::from_utf8(out_static).expect("utf8"),
+            *expected_static,
+            "static output mismatch for {input:?}"
+        );
+
+        for policy in &policies {
+            let expected_out = engine.scrub_slice_with_policy(bytes, policy);
+            assert!(
+                !expected_out
+                    .windows(digits_12.len())
+                    .any(|w| w == digits_12.as_bytes()),
+                "numeric payload leaked under monotonicity tripwire for {input:?}"
+            );
+            assert_one_byte_parity_and_zero_bleed(&engine, bytes, policy);
+            let (f7, out7) = run_stream_with_policy(&engine, bytes, &[7], policy);
+            assert_eq!(f7, findings, "7-byte findings mismatch for {input:?}");
+            assert_eq!(out7, expected_out, "7-byte output mismatch for {input:?}");
+            for cut in 1..bytes.len() {
+                let (f, out) = run_stream_with_policy(&engine, bytes, &[cut, bytes.len()], policy);
+                assert_eq!(f, findings, "cut {cut} findings mismatch for {input:?}");
+                assert_eq!(out, expected_out, "cut {cut} output mismatch for {input:?}");
+            }
+        }
+    }
+
+    // Explicitly pin the v0.2.0 over-redaction retained by structural monotonicity.
+    let retained = format!(r#"["{pw_title}:", [true, 123]]"#);
+    let retained_bytes = retained.as_bytes();
+    assert!(is_valid_json(retained_bytes));
+    let retained_f = engine.scan_slice(retained_bytes);
+    assert_eq!(retained_f.len(), 1);
+    for policy in &policies {
+        let expected_out = engine.scrub_slice_with_policy(retained_bytes, policy);
+        assert_one_byte_parity_and_zero_bleed(&engine, retained_bytes, policy);
+        let (f7, out7) = run_stream_with_policy(&engine, retained_bytes, &[7], policy);
+        assert_eq!(f7, retained_f);
+        assert_eq!(out7, expected_out);
     }
 }
