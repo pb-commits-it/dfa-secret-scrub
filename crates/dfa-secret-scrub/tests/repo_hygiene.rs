@@ -394,7 +394,7 @@ fn svg_plates_have_no_external_fetches_or_unattributed_embedded_fonts() {
 fn public_repository_layout_matches_positive_allowlist() {
     let root = workspace_root();
     let force_archive_walk = std::env::var("DFA_SCRUB_CHECK_ARCHIVE_TREE").as_deref() == Ok("1");
-    let has_git = root.join(".git").exists();
+    let has_git = root.join(".git").symlink_metadata().is_ok();
 
     let allowed_top_tracked: BTreeSet<&str> = [
         "Cargo.toml",
@@ -412,7 +412,33 @@ fn public_repository_layout_matches_positive_allowlist() {
     .collect();
     let allowed_docs: BTreeSet<&str> = ["assets"].into_iter().collect();
 
-    if has_git && !force_archive_walk {
+    if force_archive_walk {
+        let mut allowed_top_fs = allowed_top_tracked;
+        for extra in [".git", "target", ".toolchain", ".scratch", "node_modules"] {
+            allowed_top_fs.insert(extra);
+        }
+        for entry in fs::read_dir(&root).expect("read workspace root") {
+            let entry = entry.expect("dir entry");
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            assert!(
+                allowed_top_fs.contains(name_str.as_ref()),
+                "unexpected top-level archive entry {name_str:?}"
+            );
+        }
+        let docs_dir = root.join("docs");
+        if docs_dir.is_dir() {
+            for entry in fs::read_dir(&docs_dir).expect("read docs/") {
+                let entry = entry.expect("docs entry");
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy();
+                assert!(
+                    allowed_docs.contains(name_str.as_ref()),
+                    "unexpected docs/ archive entry {name_str:?}"
+                );
+            }
+        }
+    } else if has_git {
         let out = Command::new("git")
             .args(["-C", root.to_str().expect("utf8 root"), "ls-files", "-z"])
             .output()
@@ -440,30 +466,24 @@ fn public_repository_layout_matches_positive_allowlist() {
             }
         }
     } else {
-        let mut allowed_top_fs = allowed_top_tracked;
-        for extra in ["target", ".toolchain", ".scratch", "node_modules"] {
-            allowed_top_fs.insert(extra);
-        }
-        for entry in fs::read_dir(&root).expect("read workspace root") {
-            let entry = entry.expect("dir entry");
-            let name = entry.file_name();
-            let name_str = name.to_string_lossy();
+        // Unpacked source archive without `.git` and without `DFA_SCRUB_CHECK_ARCHIVE_TREE=1`:
+        // verify required core repository manifests and source directories exist without rejecting
+        // local contributor notes or editor files.
+        for req in [
+            "Cargo.toml",
+            "Cargo.lock",
+            "LICENSE",
+            "README.md",
+            "deny.toml",
+            "crates",
+            "docs/assets",
+            "packages",
+            "scripts",
+        ] {
             assert!(
-                allowed_top_fs.contains(name_str.as_ref()),
-                "unexpected top-level archive entry {name_str:?}"
+                root.join(req).exists(),
+                "missing required repository path {req:?} in archive root"
             );
-        }
-        let docs_dir = root.join("docs");
-        if docs_dir.is_dir() {
-            for entry in fs::read_dir(&docs_dir).expect("read docs/") {
-                let entry = entry.expect("docs entry");
-                let name = entry.file_name();
-                let name_str = name.to_string_lossy();
-                assert!(
-                    allowed_docs.contains(name_str.as_ref()),
-                    "unexpected docs/ archive entry {name_str:?}"
-                );
-            }
         }
     }
 }
@@ -471,7 +491,7 @@ fn public_repository_layout_matches_positive_allowlist() {
 #[test]
 fn release_version_and_typescript_exports_stay_in_parity() {
     let root = workspace_root();
-    let expected_version = "0.2.0";
+    let expected_version = "0.2.1";
 
     let root_toml = read_text(&root.join("Cargo.toml"));
     assert!(
@@ -509,6 +529,19 @@ fn release_version_and_typescript_exports_stay_in_parity() {
     assert!(
         readme.contains("5.13 GiB/s") && readme.contains("187.7 us") && readme.contains("363.4 us"),
         "README.md throughput and ReDoS tables must match measured v0.2.0 Criterion results"
+    );
+    assert!(
+        readme.contains("## Release Notes (v0.2.1)")
+            && readme.contains("LineQuoteState")
+            && readme.contains("unclosed same-type quote")
+            && readme.contains("bounded continuation probes"),
+        "README.md must document v0.2.1 closing-quote hardening and its residual scope boundary"
+    );
+    assert!(
+        readme.contains("DFA_SCRUB_CHECK_ARCHIVE_TREE=1")
+            && readme.contains("DFA_SCRUB_BUDGET_US")
+            && readme.contains("VERIFY_REQUIRE_SECURITY=1"),
+        "README.md must document opt-in verification flags"
     );
 }
 
