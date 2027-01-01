@@ -2398,6 +2398,422 @@ fn residual_logfmt_glued_and_unterminated_json_keyword_tails_fail_closed() {
     }
 }
 
+fn run_stream_cut_with_holdback_check(
+    engine: &Engine,
+    input: &[u8],
+    cut: usize,
+    policy: &RedactionPolicy,
+) -> (Vec<dfa_secret_scrub::Finding>, Vec<u8>) {
+    let split = cut.min(input.len());
+    let mut scanner = engine.stream_scanner();
+    let mut scan_findings = scanner.push_chunk(&input[..split]);
+    scan_findings.extend(scanner.push_chunk(&input[split..]));
+    assert!(scanner.metrics().peak_holdback_bytes <= STREAM_HOLDBACK_BYTES);
+    scan_findings.extend(scanner.finish());
+
+    let mut scrubber = engine.stream_scrubber_with_policy(Vec::<u8>::new(), policy.clone());
+    scrubber.write_chunk(&input[..split]).expect("write c1");
+    scrubber.write_chunk(&input[split..]).expect("write c2");
+    assert!(scrubber.metrics().peak_holdback_bytes <= STREAM_HOLDBACK_BYTES);
+    let (out, scrub_findings) = scrubber.finish().expect("finish");
+    assert_eq!(scan_findings, scrub_findings);
+    (scrub_findings, out)
+}
+
+#[test]
+fn residual_logfmt_and_json_keyword_differential_fuzz_and_linearity() {
+    let engine = Engine::strict_ruleset();
+    let policies = [
+        RedactionPolicy::static_mask(b"[REDACTED]").expect("mask"),
+        RedactionPolicy::rule_tagged(),
+        synth_hmac_policy(111),
+    ];
+
+    let default_keys = ContextConfig::default_sensitive_keys();
+    let seps: [&[u8]; 4] = [b"=", b":", b": ", b"=\t"];
+    let quotes: [u8; 2] = *b"\"'";
+    let pad80 = vec![b' '; 80];
+    let base62: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    let alpha_lower: &[u8] = b"abcdefghijklmnopqrstuvwxyz";
+
+    let mut rng: u64 = 0xD1FF_F022_2027_0201;
+    let mut next_u64 = || -> u64 {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+
+    let mut buf = Vec::with_capacity(256);
+    let mut tok = Vec::with_capacity(24);
+
+    // Stratum 1a: 4,096 non-residual Class (a) logfmt-glued trials -> 0 leaks + exact slice == stream parity.
+    for trial in 0..4096usize {
+        tok.clear();
+        tok.push(alpha_lower[(next_u64() as usize) % alpha_lower.len()]);
+        for _ in 0..13 {
+            tok.push(base62[(next_u64() as usize) % base62.len()]);
+        }
+
+        let ctx_kind = trial % 7;
+        let q = if ctx_kind == 5 {
+            b'\''
+        } else {
+            quotes[(next_u64() as usize) & 1]
+        };
+        let use_long_ws = (trial % 11) == 0 && ctx_kind != 5;
+        let use_bearer = (trial % 9) == 0;
+
+        buf.clear();
+        match ctx_kind {
+            0 => {}
+            1 => {
+                if q == b'"' {
+                    buf.extend_from_slice(br#"msg="ok" "#);
+                } else {
+                    buf.extend_from_slice(b"msg='ok' ");
+                }
+            }
+            2 => buf.extend_from_slice(br#"{"a":"b"} "#),
+            3 => buf.extend_from_slice(b"note=don't users' "),
+            4 => buf.extend_from_slice(br#"len=12" "#),
+            5 => buf.extend_from_slice(br#"{"msg":""#),
+            _ => {
+                // Unbalanced earlier same-type quote crossed strictly with Layer-2A-distinguishable
+                // bare non-logfmt token `<S> tag=<q>v1<q>`.
+                buf.extend_from_slice(b"err=");
+                buf.push(q);
+                buf.extend_from_slice(b"trunc; ");
+            }
+        }
+
+        if use_bearer {
+            buf.extend_from_slice(b"Authorization");
+        } else {
+            let key = &default_keys[(next_u64() as usize) % default_keys.len()];
+            buf.extend_from_slice(key);
+        }
+
+        if use_long_ws {
+            buf.push(if (next_u64() & 1) == 0 { b':' } else { b'=' });
+            buf.extend_from_slice(&pad80);
+        } else if ctx_kind == 5 {
+            buf.push(if (next_u64() & 1) == 0 { b'=' } else { b':' });
+        } else {
+            buf.extend_from_slice(seps[(next_u64() as usize) % seps.len()]);
+        }
+
+        if use_bearer {
+            buf.extend_from_slice(b"Bearer ");
+        }
+
+        let q_pos = buf.len();
+        buf.push(q);
+        buf.push(b' ');
+
+        let shape = if ctx_kind == 6 {
+            0
+        } else {
+            (next_u64() as usize) % 5
+        };
+        match shape {
+            0 => {
+                buf.extend_from_slice(&tok);
+                buf.extend_from_slice(b" tag=");
+                buf.push(q);
+                buf.extend_from_slice(b"v1");
+                buf.push(q);
+            }
+            1 => {
+                buf.extend_from_slice(b"env=");
+                buf.extend_from_slice(&tok);
+                buf.extend_from_slice(b" tag=");
+                buf.push(q);
+                buf.extend_from_slice(b"v1");
+                buf.push(q);
+                buf.extend_from_slice(b" next=ok");
+            }
+            2 => {
+                buf.extend_from_slice(&tok);
+                buf.push(b'=');
+                buf.push(q);
+                buf.extend_from_slice(b"v1");
+                buf.push(q);
+            }
+            3 => {
+                buf.extend_from_slice(&tok);
+                buf.extend_from_slice(b" tag=");
+                buf.push(q);
+                buf.push(q);
+            }
+            _ => {
+                buf.extend_from_slice(&tok);
+                buf.extend_from_slice(b" tag:");
+                buf.push(q);
+                buf.extend_from_slice(b"v1");
+                buf.push(q);
+            }
+        }
+
+        if ctx_kind == 5 {
+            buf.extend_from_slice(br#""}"#);
+        } else if (next_u64() & 1) == 0 {
+            buf.push(b'\n');
+        }
+
+        let policy = &policies[trial % policies.len()];
+        let expected_f = engine.scan_slice(&buf);
+        let expected_out = engine.scrub_slice_with_policy(&buf, policy);
+        assert!(
+            !expected_out.windows(tok.len()).any(|w| w == tok.as_slice()),
+            "Stratum 1a Class (a) trial {trial} leaked (ctx={ctx_kind}, shape={shape}): {:?}",
+            String::from_utf8_lossy(&buf)
+        );
+        let (f_cut, out_cut) = run_stream_cut_with_holdback_check(&engine, &buf, q_pos + 1, policy);
+        assert_eq!(f_cut, expected_f, "Stratum 1a cut findings mismatch");
+        assert_eq!(out_cut, expected_out, "Stratum 1a cut output mismatch");
+        if trial % 64 == 0 {
+            for p in &policies {
+                assert_one_byte_parity_and_zero_bleed(&engine, &buf, p);
+            }
+        }
+    }
+
+    // Stratum 1b: 4,096 non-residual Class (b) unterminated JSON-keyword trials -> 0 leaks + parity.
+    let keywords: [&[u8]; 3] = [b"true", b"false", b"null"];
+    for trial in 0..4096usize {
+        tok.clear();
+        for _ in 0..12 {
+            tok.push(b'0' + ((next_u64() as u8) % 10));
+        }
+        let kw = keywords[(next_u64() as usize) % keywords.len()];
+
+        let ctx_kind = trial % 7;
+        let q = if ctx_kind == 5 {
+            b'\''
+        } else {
+            quotes[(next_u64() as usize) & 1]
+        };
+        let use_long_ws = (trial % 11) == 0 && ctx_kind != 5;
+        let use_bearer = (trial % 9) == 0;
+
+        buf.clear();
+        match ctx_kind {
+            0 => {}
+            1 => {
+                if q == b'"' {
+                    buf.extend_from_slice(br#"msg="ok" "#);
+                } else {
+                    buf.extend_from_slice(b"msg='ok' ");
+                }
+            }
+            2 => buf.extend_from_slice(br#"{"a":"b"} "#),
+            3 => buf.extend_from_slice(b"note=don't users' "),
+            4 => buf.extend_from_slice(br#"len=12" "#),
+            5 => buf.extend_from_slice(br#"{"msg":""#),
+            _ => {
+                // Unbalanced earlier same-type quote crossed strictly with Layer-2B-distinguishable shapes.
+                buf.extend_from_slice(b"err=");
+                buf.push(q);
+                buf.extend_from_slice(b"trunc; ");
+            }
+        }
+
+        if use_bearer {
+            buf.extend_from_slice(b"Authorization");
+        } else {
+            let key = &default_keys[(next_u64() as usize) % default_keys.len()];
+            buf.extend_from_slice(key);
+        }
+
+        if use_long_ws {
+            buf.push(if (next_u64() & 1) == 0 { b':' } else { b'=' });
+            buf.extend_from_slice(&pad80);
+        } else if ctx_kind == 5 {
+            buf.push(if (next_u64() & 1) == 0 { b'=' } else { b':' });
+        } else {
+            buf.extend_from_slice(seps[(next_u64() as usize) % seps.len()]);
+        }
+
+        if use_bearer {
+            buf.extend_from_slice(b"Bearer ");
+        }
+
+        let q_pos = buf.len();
+        buf.push(q);
+
+        // Shapes 0..=4 are Layer-2B-distinguishable even under an open same-type quote;
+        // shapes 5..=8 are closed unconditionally by Layer 1 under non-residual contexts.
+        let shape = if ctx_kind == 6 {
+            (next_u64() as usize) % 5
+        } else {
+            (next_u64() as usize) % 9
+        };
+        match shape {
+            0 => {
+                buf.push(b',');
+                buf.extend_from_slice(&tok);
+                buf.push(b',');
+                buf.extend_from_slice(kw);
+                buf.extend_from_slice(b",\n");
+            }
+            1 => {
+                buf.push(b',');
+                buf.extend_from_slice(kw);
+                buf.push(b',');
+                buf.extend_from_slice(&tok);
+                buf.extend_from_slice(b",\n");
+            }
+            2 => {
+                buf.extend_from_slice(b":[");
+                buf.extend_from_slice(&tok);
+                buf.push(b',');
+                buf.extend_from_slice(kw);
+                buf.push(b']');
+            }
+            3 => {
+                buf.extend_from_slice(b",[");
+                buf.extend_from_slice(&tok);
+                buf.push(b',');
+                buf.extend_from_slice(kw);
+                buf.push(b']');
+            }
+            4 => {
+                buf.push(b':');
+                buf.extend_from_slice(&tok);
+                buf.push(b',');
+                buf.extend_from_slice(kw);
+                buf.push(b']');
+            }
+            5 => {
+                buf.push(b',');
+                buf.extend_from_slice(&tok);
+                buf.push(b',');
+                buf.extend_from_slice(kw);
+                buf.push(b']');
+            }
+            6 => {
+                buf.push(b',');
+                buf.extend_from_slice(kw);
+                buf.push(b',');
+                buf.extend_from_slice(&tok);
+                buf.push(b']');
+            }
+            7 => {
+                buf.extend_from_slice(b"},");
+                buf.extend_from_slice(&tok);
+                buf.push(b',');
+                buf.extend_from_slice(kw);
+                buf.push(b']');
+            }
+            _ => {
+                buf.push(b',');
+                buf.extend_from_slice(&tok);
+                buf.push(b',');
+                buf.push(q);
+                buf.push(b'x');
+                buf.push(q);
+                buf.push(b'\n');
+            }
+        }
+
+        if ctx_kind == 5 {
+            buf.extend_from_slice(br#""}"#);
+        }
+
+        let policy = &policies[trial % policies.len()];
+        let expected_f = engine.scan_slice(&buf);
+        let expected_out = engine.scrub_slice_with_policy(&buf, policy);
+        assert!(
+            !expected_out.windows(tok.len()).any(|w| w == tok.as_slice()),
+            "Stratum 1b Class (b) trial {trial} leaked (ctx={ctx_kind}, shape={shape}): {:?}",
+            String::from_utf8_lossy(&buf)
+        );
+        let (f_cut, out_cut) = run_stream_cut_with_holdback_check(&engine, &buf, q_pos + 1, policy);
+        assert_eq!(f_cut, expected_f, "Stratum 1b cut findings mismatch");
+        assert_eq!(out_cut, expected_out, "Stratum 1b cut output mismatch");
+        if trial % 64 == 0 {
+            for p in &policies {
+                assert_one_byte_parity_and_zero_bleed(&engine, &buf, p);
+            }
+        }
+    }
+
+    // Stratum 2: 1,024 documented-residual parity fuzz trials (unbalanced earlier same-type quote
+    // crossed with suffixes accepted by the bounded continuation probes): assert deterministic
+    // scan_slice == StreamScanner and scrub_slice_with_policy == StreamScrubber parity across
+    // all 3 policies, quote-boundary 2-chunk cuts, sampled 1-byte splits, and <= 2048 B holdback.
+    for trial in 0..1024usize {
+        tok.clear();
+        tok.push(alpha_lower[(next_u64() as usize) % alpha_lower.len()]);
+        for _ in 0..11 {
+            tok.push(base62[(next_u64() as usize) % base62.len()]);
+        }
+        let mut digits = Vec::with_capacity(12);
+        for _ in 0..12 {
+            digits.push(b'0' + ((next_u64() as u8) % 10));
+        }
+
+        let q = quotes[(next_u64() as usize) & 1];
+        let kw = keywords[(next_u64() as usize) % keywords.len()];
+        let key = &default_keys[(next_u64() as usize) % default_keys.len()];
+
+        buf.clear();
+        buf.extend_from_slice(b"err=");
+        buf.push(q);
+        buf.extend_from_slice(b"trunc; ");
+        buf.extend_from_slice(key);
+        buf.extend_from_slice(seps[(next_u64() as usize) % seps.len()]);
+        let q_pos = buf.len();
+        buf.push(q);
+
+        match trial % 4 {
+            0 => {
+                buf.push(b' ');
+                buf.extend_from_slice(&tok);
+                buf.push(b'=');
+                buf.push(q);
+                buf.extend_from_slice(b"v1");
+                buf.push(q);
+            }
+            1 => {
+                buf.extend_from_slice(b" env=");
+                buf.extend_from_slice(&tok);
+                buf.extend_from_slice(b" tag=");
+                buf.push(q);
+                buf.extend_from_slice(b"v1");
+                buf.push(q);
+            }
+            2 => {
+                buf.push(b',');
+                buf.extend_from_slice(&digits);
+                buf.push(b',');
+                buf.extend_from_slice(kw);
+                buf.push(b']');
+            }
+            _ => {
+                buf.push(b':');
+                buf.extend_from_slice(kw);
+                buf.push(b'}');
+            }
+        }
+
+        let expected_f = engine.scan_slice(&buf);
+        for policy in &policies {
+            let expected_out = engine.scrub_slice_with_policy(&buf, policy);
+            let (f_cut, out_cut) =
+                run_stream_cut_with_holdback_check(&engine, &buf, q_pos + 1, policy);
+            assert_eq!(f_cut, expected_f, "Stratum 2 cut findings mismatch");
+            assert_eq!(out_cut, expected_out, "Stratum 2 cut output mismatch");
+        }
+        if trial % 32 == 0 {
+            for policy in &policies {
+                assert_one_byte_parity_and_zero_bleed(&engine, &buf, policy);
+            }
+        }
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(48))]
 
@@ -2453,5 +2869,105 @@ proptest! {
         prop_assert_eq!(out_rand, expected_scrubbed);
 
         assert_one_byte_parity_and_zero_bleed(&engine, bytes, &policy);
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    #[test]
+    fn residual_classes_match_slice_across_arbitrary_chunk_splits_and_all_policies(
+        seed in any::<u32>(),
+        splits in prop::collection::vec(
+            prop_oneof![0usize..=1, 1usize..=64, 65usize..=2048, 2049usize..=65_536],
+            1..20,
+        )
+        .prop_map(|mut v| {
+            if v.iter().all(|&s| s == 0) {
+                v[0] = 1;
+            }
+            v
+        }),
+    ) {
+        let engine = Engine::strict_ruleset();
+        let pw = ["pass", "word"].concat();
+        let pw_title = ["Pass", "word"].concat();
+        let ak = ["api", "_key"].concat();
+        let auth = "Authorization";
+        let pad80 = " ".repeat(80);
+
+        let s_a1 = format!("a{}", synth_opaque_secret(15, seed));
+        let s_a2 = format!("b{}", synth_opaque_secret(15, seed.wrapping_add(11)));
+        let d_b1: String = (0..12)
+            .map(|i| (b'0' + (((seed.wrapping_add(i * 7)) % 10) as u8)) as char)
+            .collect();
+        let d_b2: String = (0..12)
+            .map(|i| (b'0' + (((seed.wrapping_add(i * 13 + 3)) % 10) as u8)) as char)
+            .collect();
+
+        let corpus = format!(
+            concat!(
+                "msg=\"Enter {pw}:\" level=info user=\"alice\"\n",
+                "{pw}=\" {s_a1} tag=\"v1\"\n",
+                "{ak}:{pad80}\" env={s_a2} tag=\"v1\" next=ok\n",
+                "{{\"{pw_title}:\": {{\"nested\": 42}}}}\n",
+                "{pw}=\",{d_b1},true]\n",
+                "{auth}: Bearer \",{d_b2},false]\n",
+                "[\"{pw_title}:\", [123, true]]\n",
+            ),
+            pw = pw,
+            pw_title = pw_title,
+            ak = ak,
+            auth = auth,
+            pad80 = pad80,
+            s_a1 = s_a1,
+            s_a2 = s_a2,
+            d_b1 = d_b1,
+            d_b2 = d_b2,
+        );
+        let bytes = corpus.as_bytes();
+
+        let policies = [
+            RedactionPolicy::static_mask(b"[REDACTED]").expect("mask"),
+            RedactionPolicy::rule_tagged(),
+            synth_hmac_policy((seed & 0xFF) as u8),
+        ];
+
+        let expected_findings = engine.scan_slice(bytes);
+        for policy in &policies {
+            let expected_scrubbed = engine.scrub_slice_with_policy(bytes, policy);
+
+            // Assert all non-residual Class (a) and Class (b) secrets are absent from scrubbed output.
+            for secret_needle in [&s_a1, &s_a2, &d_b1, &d_b2] {
+                prop_assert!(
+                    !expected_scrubbed
+                        .windows(secret_needle.len())
+                        .any(|w| w == secret_needle.as_bytes()),
+                    "non-residual secret leaked: {}",
+                    secret_needle
+                );
+            }
+
+            // Assert harmless logfmt and JSON controls remain intact.
+            let scrubbed_str = String::from_utf8(expected_scrubbed.clone()).expect("utf8");
+            prop_assert!(
+                scrubbed_str.contains("level=info user=\"alice\""),
+                "harmless logfmt control altered"
+            );
+            prop_assert!(
+                scrubbed_str.contains("{\"nested\": 42}"),
+                "harmless nested JSON control altered"
+            );
+            prop_assert!(
+                scrubbed_str.contains("[123, true]"),
+                "harmless JSON array control altered"
+            );
+
+            let (f_rand, out_rand) = run_stream_with_policy(&engine, bytes, &splits, policy);
+            prop_assert_eq!(f_rand, expected_findings.clone());
+            prop_assert_eq!(out_rand, expected_scrubbed);
+
+            assert_one_byte_parity_and_zero_bleed(&engine, bytes, policy);
+        }
     }
 }

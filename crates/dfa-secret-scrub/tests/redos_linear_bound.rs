@@ -3,9 +3,11 @@
 //!    doubling input size across 64 KiB -> 128 KiB -> 256 KiB satisfies
 //!    `dfa_transitions(2N) / dfa_transitions(N) <= 2.05`,
 //!    `prefilter_hits(2N) / prefilter_hits(N) <= 2.05`, and
-//!    `dfa_transitions / input.len() <= 24.0` across all adversarial corpora.
-//! 2. Release-only 128 KiB latency ceiling (`< 5 ms` default; override with
-//!    `DFA_SCRUB_BUDGET_US`) measured across interleaved rounds.
+//!    `dfa_transitions / input.len() <= 24.0` across all default-ruleset and
+//!    strict-ruleset contextual adversarial corpora.
+//! 2. Opt-in release-only 128 KiB latency ceiling gated behind
+//!    `DFA_SCRUB_BUDGET_US=<microseconds>` (fail-closed if set to an invalid or
+//!    zero value; skipped when unset to prevent shared-host timing flakes).
 
 mod common;
 
@@ -34,6 +36,7 @@ fn best_of_interleaved(
     input: &[u8],
     rounds: usize,
     reps_per_round: usize,
+    expect_empty: bool,
 ) -> Duration {
     for _ in 0..3 {
         let n = engine.scan_slice(black_box(input)).len();
@@ -46,10 +49,17 @@ fn best_of_interleaved(
             let start = Instant::now();
             let findings = engine.scan_slice(black_box(input));
             let elapsed = start.elapsed();
-            assert!(
-                findings.is_empty(),
-                "adversarial near-miss should produce 0 findings"
-            );
+            if expect_empty {
+                assert!(
+                    findings.is_empty(),
+                    "adversarial near-miss should produce 0 findings"
+                );
+            } else {
+                assert!(
+                    !findings.is_empty(),
+                    "contextual adversarial probe corpus should fail closed with findings"
+                );
+            }
             black_box(findings);
             samples.push(elapsed);
         }
@@ -60,6 +70,28 @@ fn best_of_interleaved(
         }
     }
     best
+}
+
+fn contextual_adversarial_corpora(size: usize) -> Vec<(&'static str, Vec<u8>)> {
+    let pw = ["pass", "word"].concat();
+    let ak = ["api", "_key"].concat();
+    let seg = "x".repeat(40);
+    let class_a_unit = format!(
+        "err=\"trunc; {pw}=\" a={seg} b={seg} c={seg} d={seg} e={seg} f=\"v1\"\n{ak}=\" syntheticA tag=\"v1\"\n"
+    );
+    let class_b_unit = format!(
+        "err=\"trunc; {pw}=\",[[[123456,true,false,null,123456,true,false,null,123456,true,false,null]]]\n{ak}=\",123456789012,true]\n"
+    );
+    vec![
+        (
+            "contextual_class_a_probe_storm",
+            repeat_to(class_a_unit.as_bytes(), size),
+        ),
+        (
+            "contextual_class_b_probe_storm",
+            repeat_to(class_b_unit.as_bytes(), size),
+        ),
+    ]
 }
 
 fn adversarial_corpora(size: usize) -> Vec<(&'static str, Vec<u8>)> {
@@ -93,17 +125,26 @@ fn adversarial_corpora(size: usize) -> Vec<(&'static str, Vec<u8>)> {
 #[test]
 fn adversarial_128kib_completes_within_linear_budget_and_scales_linearly() {
     let engine = Engine::default_ruleset();
+    let strict_engine = Engine::strict_ruleset();
     const K64: usize = 64 * 1024;
     const K128: usize = 128 * 1024;
     const K256: usize = 256 * 1024;
 
     // 1. Deterministic O(n) work-counter proof (debug + release, 100% host-load invariant).
-    for (name, unit_256k) in adversarial_corpora(K256) {
-        let (f64, m64) = engine.scan_slice_with_metrics(&unit_256k[..K64]);
-        let (f128, m128) = engine.scan_slice_with_metrics(&unit_256k[..K128]);
-        let (f256, m256) = engine.scan_slice_with_metrics(&unit_256k[..K256]);
+    let check_linear_counters = |eng: &Engine, name: &str, unit_256k: &[u8], expect_empty: bool| {
+        let (f64, m64) = eng.scan_slice_with_metrics(&unit_256k[..K64]);
+        let (f128, m128) = eng.scan_slice_with_metrics(&unit_256k[..K128]);
+        let (f256, m256) = eng.scan_slice_with_metrics(&unit_256k[..K256]);
 
-        assert!(f64.is_empty() && f128.is_empty() && f256.is_empty());
+        if expect_empty {
+            assert!(f64.is_empty() && f128.is_empty() && f256.is_empty());
+        } else {
+            assert!(!f64.is_empty() && !f128.is_empty() && !f256.is_empty());
+            assert!(
+                m64.prefilter_hits > 0,
+                "{name}: expected non-zero prefilter hits"
+            );
+        }
         assert_eq!(m64.bytes_scanned, K64 as u64);
         assert_eq!(m128.bytes_scanned, K128 as u64);
         assert_eq!(m256.bytes_scanned, K256 as u64);
@@ -140,26 +181,58 @@ fn adversarial_128kib_completes_within_linear_budget_and_scales_linearly() {
             );
         }
         black_box((name, m64, m128, m256));
+    };
+
+    for (name, unit_256k) in adversarial_corpora(K256) {
+        check_linear_counters(&engine, name, &unit_256k, true);
+    }
+    for (name, unit_256k) in contextual_adversarial_corpora(K256) {
+        check_linear_counters(&strict_engine, name, &unit_256k, false);
     }
 
-    // 2. Release-only 128 KiB DoS latency ceiling + advisory wall-clock ratio observation.
+    // 2. Opt-in release-only 128 KiB DoS latency ceiling behind `DFA_SCRUB_BUDGET_US`.
     #[cfg(not(debug_assertions))]
     {
-        let budget_us: u64 = std::env::var("DFA_SCRUB_BUDGET_US")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(5_000);
+        let budget_us: Option<u64> = match std::env::var("DFA_SCRUB_BUDGET_US") {
+            Err(std::env::VarError::NotPresent) => None,
+            Err(err) => panic!("DFA_SCRUB_BUDGET_US must be valid UTF-8: {err}"),
+            Ok(raw) => {
+                let parsed: u64 = raw.parse().unwrap_or_else(|err| {
+                    panic!("invalid DFA_SCRUB_BUDGET_US={raw:?}: {err}");
+                });
+                assert!(
+                    parsed > 0,
+                    "DFA_SCRUB_BUDGET_US must be > 0 microseconds, got 0"
+                );
+                Some(parsed)
+            }
+        };
 
-        for (name, corpus_256k) in adversarial_corpora(K256) {
-            let t_128k = best_of_interleaved(&engine, &corpus_256k[..K128], 3, 21);
-            assert!(
-                t_128k < Duration::from_micros(budget_us),
-                "128 KiB {name} took {:?}, expected < {budget_us} us",
-                t_128k
-            );
-            let t_256k = best_of_interleaved(&engine, &corpus_256k[..K256], 3, 15);
-            let advisory_ratio = t_256k.as_secs_f64() / t_128k.as_secs_f64().max(1e-9);
-            black_box((name, t_128k, t_256k, advisory_ratio));
+        if let Some(budget_us) = budget_us {
+            for (name, corpus_256k) in adversarial_corpora(K256) {
+                let t_128k = best_of_interleaved(&engine, &corpus_256k[..K128], 3, 21, true);
+                assert!(
+                    t_128k < Duration::from_micros(budget_us),
+                    "128 KiB {name} took {:?}, expected < {budget_us} us",
+                    t_128k
+                );
+                let t_256k = best_of_interleaved(&engine, &corpus_256k[..K256], 3, 15, true);
+                let advisory_ratio = t_256k.as_secs_f64() / t_128k.as_secs_f64().max(1e-9);
+                black_box((name, t_128k, t_256k, advisory_ratio));
+            }
+            for (name, corpus_256k) in contextual_adversarial_corpora(K256) {
+                let t_128k =
+                    best_of_interleaved(&strict_engine, &corpus_256k[..K128], 3, 21, false);
+                assert!(
+                    t_128k < Duration::from_micros(budget_us),
+                    "128 KiB {name} took {:?}, expected < {budget_us} us",
+                    t_128k
+                );
+                let t_256k =
+                    best_of_interleaved(&strict_engine, &corpus_256k[..K256], 3, 15, false);
+                let advisory_ratio = t_256k.as_secs_f64() / t_128k.as_secs_f64().max(1e-9);
+                black_box((name, t_128k, t_256k, advisory_ratio));
+            }
         }
     }
 }

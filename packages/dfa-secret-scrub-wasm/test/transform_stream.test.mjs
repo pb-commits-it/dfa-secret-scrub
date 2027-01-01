@@ -604,3 +604,87 @@ test("index.d.ts exports match index.mjs runtime exports", () => {
   assert.ok(dts.includes("ContextualField"));
   assert.ok(!dts.includes('"sha256"'));
 });
+
+test("v0.2.1 residual logfmt-glued and unterminated JSON-keyword contextual shapes redact across 1-byte WASM streams and all policies", async () => {
+  const ruleset = compileRuleset({
+    includeDefaults: true,
+    contextual: true,
+  });
+
+  try {
+    const pw = ["pass", "word"].join("");
+    const pwTitle = ["Pass", "word"].join("");
+    const ak = ["api", "_key"].join("");
+    const sec = ["sec", "ret"].join("");
+    const auth = "Authorization";
+    const pad80 = " ".repeat(80);
+
+    const secretA1 =
+      "s" +
+      Array.from({ length: 16 }, (_, i) => BASE62[(i * 17 + 5) % BASE62.length]).join("");
+    const secretA2 =
+      "t" +
+      Array.from({ length: 16 }, (_, i) => BASE62[(i * 23 + 11) % BASE62.length]).join("");
+    const digitsB1 = Array.from({ length: 12 }, (_, i) => String((i * 7 + 2) % 10)).join("");
+    const digitsB2 = Array.from({ length: 12 }, (_, i) => String((i * 9 + 4) % 10)).join("");
+
+    const payload = [
+      `msg="Enter ${pw}:" level=info user="alice"`,
+      `${pw}=" ${secretA1} tag="v1"`,
+      `${ak}:${pad80}" env=${secretA2} tag="v1" next=ok`,
+      `{"msg":"${sec}=' ${secretA1} tag='v1'"}`,
+      `{"${pwTitle}:": {"nested": 42}}`,
+      `${pw}=",${digitsB1},true]`,
+      `${ak}=":${digitsB2},true]`,
+      `${sec}=":[true]`,
+      `${auth}: Bearer ",${digitsB1},false]`,
+      `["${pwTitle}:", [123, true]]`,
+      "",
+    ].join("\n");
+
+    const key = new Uint8Array(32).map((_, i) => (i * 29 + 13) & 0xff);
+    const policies = [
+      { mode: "static", replacement: "[REDACTED]" },
+      { mode: "rule" },
+      { mode: "hmac-sha256", key, prefix: "REDACTED:hmac:", hexChars: 16 },
+    ];
+
+    for (const redaction of policies) {
+      const sliceRes = scrubBytes(enc.encode(payload), { ruleset, redaction });
+      const expectedText = dec.decode(sliceRes.output);
+
+      assert.equal(sliceRes.findings.length, 7, `expected 7 findings for ${redaction.mode}`);
+      assert.ok(sliceRes.metrics.peakHoldbackBytes <= 2048n);
+
+      for (const secretNeedle of [secretA1, secretA2, digitsB1, digitsB2]) {
+        assert.ok(
+          !expectedText.includes(secretNeedle),
+          `secret ${secretNeedle} leaked under policy ${redaction.mode}`,
+        );
+      }
+
+      assert.ok(expectedText.includes('level=info user="alice"'));
+      assert.ok(expectedText.includes('{"nested": 42}'));
+      assert.ok(expectedText.includes("[123, true]"));
+
+      for (const chunkSize of [1, 7]) {
+        const seenMetrics = [];
+        const { text, findings } = await pipeChunked(payload, chunkSize, {
+          ruleset,
+          redaction,
+          onMetrics: (m) => seenMetrics.push(m),
+        });
+        assert.equal(
+          text,
+          expectedText,
+          `WASM chunk ${chunkSize} mismatch under policy ${redaction.mode}`,
+        );
+        assert.deepEqual(findings, sliceRes.findings);
+        assert.ok(seenMetrics.length >= 1);
+        assert.ok(seenMetrics.at(-1).peakHoldbackBytes <= 2048n);
+      }
+    }
+  } finally {
+    ruleset.dispose();
+  }
+});
